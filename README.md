@@ -232,12 +232,37 @@ Guarded request CLIs:
 - `http`
 - `https`
 
-ProtectMe also inspects approved non-network wrappers such as `sudo`, `env`, `time`, `timeout`, and `nice` when they launch a supported request CLI. URL-bearing proxy and resolver options are treated as additional destinations. Static option sources that can hide destinations, such as `curl --config` or `wget --input-file`, fail closed. A bare number in a target position, such as the value of an option ProtectMe does not know, also fails closed instead of being read as an IPv4 shorthand host.
+Destinations in any other command are checked too, whichever program runs:
+
+- A URL with a scheme anywhere in the command, such as `git clone https://...`, `pip install https://...`, a URL inside `python3 -c "..."` or `node -e "..."`, a heredoc, or a variable assignment. `file://` and `unix://` are local and ignored.
+- An IPv4 address anywhere in the command. `0.0.0.0` is a bind address and ignored.
+- A `user@host:path` remote, such as `git@host:team/repo.git`.
+- The host argument of a networking tool: `ssh`, `mosh`, `scp`, `rsync`, `sftp`, `nc`, `ncat`, `netcat`, `telnet`, `ftp`, `ping`, `traceroute`, `tracepath`, `mtr`, `dig`, `nslookup`, `host`, `whois`, `nmap`, `socat`, and `openssl s_client -connect`. The first host of such a tool counts even without a dot, such as an SSH config alias.
+
+These follow the same allow list, deny list, and approval prompt as a guarded CLI. A destination written with a shell variable (`ssh $HOST`, `git clone https://$HOST/repo`) is blocked outright.
+
+ProtectMe finds a guarded CLI in these places and checks its host like a plain command:
+
+- Behind a wrapper: `command`, `env`, `exec`, `nice`, `sudo`, `time`, `timeout`, `nohup`, `setsid`, `stdbuf`, `taskset`, `chrt`, `ionice`, `unshare`, `doas`, `runuser`, `systemd-run`.
+- Inside shell structure: subshells `( ... )`, groups `{ ...; }`, command and process substitution `$( ... )` and `<( ... )`, background jobs with `&`, function bodies, and `if`, `elif`, `else`, `while`, `until`, `for`, and `case` statements.
+- Inside a command string: `sh -c`, `bash -c`, `zsh -c`, `dash -c`, `ksh -c`, `eval`, `watch`, and `runuser -c`.
+
+A command is blocked outright, with no approval prompt, when ProtectMe cannot tell what a guarded CLI would contact:
+
+- A guarded CLI name appears somewhere ProtectMe cannot parse, such as behind an unlisted wrapper (`xargs curl`, `strace curl`, `find -exec curl`), in text piped or redirected to another program (`echo 'curl ...' | sh`), or in an alias, variable, or trap. Run the request as a plain command instead.
+- The request host comes from a shell variable or command substitution (`curl $URL`, `curl "https://$HOST/x"`). A variable after a literal host is fine (`curl "https://api.example.com/$PATH"`, `curl localhost:$PORT`).
+- The command name itself comes from a shell expansion or glob (`$CMD ...`, `${C}rl ...`, `/usr/bin/cur? ...`). A literal name after an expanded directory is fine (`$HOME/bin/tool`).
+
+A guarded CLI name or a URL is treated as plain text, and not blocked, in commands that never run their arguments: `grep`, `rg`, `which`, `command -v`, `type`, `man`, `ls`, `cat`, `echo`, `printf`, `head`, `tail`, `sort`, `uniq`, `wc`, common file commands, `go doc`, and `git` subcommands such as `commit`, `log`, `diff`, and `show`. Package installs such as `brew install wget` and `npm install http` may name a guarded CLI, but a URL in them is still checked. The exemption is dropped when the text could reach another program: the command redirects to a file, or the line has a pipe or substitution and any other command on it is not in this list.
+
+URL-bearing proxy and resolver options are treated as additional destinations. Static option sources that can hide destinations, such as `curl --config` or `wget --input-file`, fail closed. A bare number in a target position, such as the value of an option ProtectMe does not know, also fails closed instead of being read as an IPv4 shorthand host.
 
 What ProtectMe cannot see:
 
-- ProtectMe inspects only the command line of the guarded CLIs above. It is not a network sandbox.
-- Network access made by other programs is not checked. Examples: `rustup-init` downloading a toolchain, `cargo` fetching crates, `npm install`, `pip install`, `git clone`, scripts in any language, and anything a downloaded installer does after it starts.
+- ProtectMe inspects only the text of the command. It is not a network sandbox.
+- A destination that is not written in the command is not checked. Examples: a host built from pieces or decoded at run time, a bare hostname passed to a program that is not a listed networking tool, and a URL read from a file or environment variable by a script.
+- A guarded CLI that never appears by name on the command line is not checked. Examples: a script file that calls `curl`, a command decoded at run time (`base64 -d | sh` with no CLI name in the text), and a renamed or copied binary.
+- Network access a program makes on its own is not checked. Examples: `rustup-init` downloading a toolchain, `cargo` fetching crates, `npm install`, `pip install`, `git clone`, scripts in any language, and anything a downloaded installer does after it starts.
 - Use OS or container network controls when you need every outbound connection enforced.
 
 Suggested workflow:

@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.2 - 2026-11-28
+
+Security: closes a network guard bypass reported for 0.2.1. A supported CLI outside plain command position produced no request candidate, so the command ran unchecked. Examples: `(curl ...)`, `{ curl ...; }`, `if ...; then curl ...; fi`, `nohup curl ...`, `echo <url> | xargs curl`, `for u in <url>; do curl "$u"; done`.
+
+- Requests inside subshells, groups, command and process substitution, background jobs, function bodies, and `if`, `while`, `until`, `for`, and `case` statements are checked by host.
+- New wrappers are unwrapped: `nohup`, `setsid`, `stdbuf`, `taskset`, `chrt`, `ionice`, `unshare`, `doas`, `runuser`, `systemd-run`.
+- Command strings are parsed as commands: `sh -c`, `bash -c`, `zsh -c`, `dash -c`, `ksh -c`, `eval`, `watch`, `runuser -c`.
+- A supported CLI name that ProtectMe cannot parse blocks the command outright, with no approval prompt. This covers unlisted wrappers such as `xargs`, `strace`, and `find -exec`, text piped or redirected to another program, aliases, variables, and traps.
+- A request whose host comes from a shell variable or command substitution is blocked outright: `curl $URL`, `curl "https://$HOST/x"`. Before, such a target was ignored and the request ran. A variable after a literal host is still checked by that host: `curl "https://api.example.com/$PATH"`.
+- A command whose name comes from a shell expansion or glob is blocked outright: `$CMD ...`, `${C}rl ...`, `/usr/bin/cur? ...`.
+- A supported CLI name is plain text in commands that never run their arguments, such as `grep`, `which`, `man`, `echo`, `git commit -m`, and `brew install`, unless the text could reach another program through a pipe, substitution, or file redirect.
+- Destinations are checked in every bash command, not only after `curl`, `wget`, `http`, and `https`: URLs with a scheme, IPv4 addresses, `user@host:path` remotes, and the host arguments of networking tools (`ssh`, `mosh`, `scp`, `rsync`, `sftp`, `nc`, `ncat`, `netcat`, `telnet`, `ftp`, `ping`, `traceroute`, `tracepath`, `mtr`, `dig`, `nslookup`, `host`, `whois`, `nmap`, `socat`, `openssl s_client -connect`). They use the same lists and approval prompt. Before, `git clone https://...`, `python3 -c "...urlopen('https://...')"`, and `nc host 80` ran unchecked.
+- A URL is plain text in commands that never open a connection, such as `echo`, `grep`, and `git commit -m`, unless the text could reach another program.
+- Changed behavior: `echo 'curl https://example.com' | sh` and similar lines are now blocked. `curl $URL` is now blocked instead of allowed.
+
 ## 0.2.1 - 2026-11-26
 
 - The prompt lists the deny choices first: `Deny once`, `Deny for session`, `Deny for project`, `Deny globally`, then the four allow choices. The list's cursor starts on its first row, so a stray Enter no longer approves a request. The labels are unchanged.
