@@ -65,8 +65,9 @@ const NETWORK_TOOL_RULES: ReadonlyMap<string, NetworkToolRules> = new Map<string
   ["nmap", { shortValueOptions: NO_VALUE_OPTIONS, valueOptions: NMAP_VALUE_OPTIONS, exactOptionsOnly: true, destinations: "all" }],
 ]);
 const SHELL_EXPANSION_PATTERN = /[`$]/u;
-// "file" and "unix" URLs name local paths and sockets.
-const LOCAL_URL_SCHEMES = new Set(["file", "unix"]);
+// "file" and "unix" URLs name local paths and sockets; "res" and "user" are Godot project and user-data paths.
+// Any other scheme is checked, so an unknown one such as "weird+ssh://host" still names a destination.
+const LOCAL_URL_SCHEMES = new Set(["file", "unix", "res", "user"]);
 const URL_PATTERN = /(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*):\/\/[^\s'"<>()\\,;]+/giu;
 const IPV4_PATTERN = /(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])/gu;
 // "git@host:team/repo.git" and other "user@host:path" remotes.

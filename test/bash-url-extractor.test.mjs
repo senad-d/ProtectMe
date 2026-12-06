@@ -473,6 +473,22 @@ test("networking tools name their host by position", () => {
   }
 });
 
+test("local path schemes such as Godot's res:// and user:// name no destination", () => {
+  for (const [command, hosts] of [
+    ['sed -i \'s|path=.*|path="res://assets/dungeon/wall.gltf"|\' export_presets.cfg && unshare -Urn godot --headless --import', []],
+    ["godot --headless --script res://tools/build.gd -- user://saves/slot1.json", []],
+    ['sed -i \'s|"res://assets/a.gltf"|"https://cdn.example/a.gltf"|\' export_presets.cfg', ["cdn.example"]],
+    ["git clone weird+ssh://w.example/x", ["w.example"]],
+    ["curl foo://evil.example/x", ["evil.example"]],
+  ]) {
+    assert.deepEqual(
+      extractBashNetworkRequestCandidates(command).map((candidate) => candidate.host),
+      hosts,
+      command,
+    );
+  }
+});
+
 test("a destination written with a shell expansion fails closed as unsupported", () => {
   for (const command of ["ssh $HOST", "nc $TARGET 80", "git clone https://$HOST/repo.git", "python3 app.py --url https://$HOST/api", 'node -e "fetch(`https://${H}/x`)"']) {
     const unsupported = extractBashNetworkRequestCandidates(command).filter((candidate) => candidate.unsupportedReason);

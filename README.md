@@ -234,7 +234,7 @@ Guarded request CLIs:
 
 Destinations in any other command are checked too, whichever program runs:
 
-- A URL with a scheme anywhere in the command, such as `git clone https://...`, `pip install https://...`, a URL inside `python3 -c "..."` or `node -e "..."`, a heredoc, or a variable assignment. `file://` and `unix://` are local and ignored.
+- A URL with a scheme anywhere in the command, such as `git clone https://...`, `pip install https://...`, a URL inside `python3 -c "..."` or `node -e "..."`, a heredoc, or a variable assignment. The generic URL scan treats `file://` and `unix://` as local paths or sockets, and Godot's `res://` and `user://` as local project and user-data paths. These schemes do not count as URL destinations. Other schemes, including unrecognized ones, are checked.
 - An IPv4 address anywhere in the command. `0.0.0.0` is a bind address and ignored.
 - A `user@host:path` remote, such as `git@host:team/repo.git`.
 - The host argument of a networking tool: `ssh`, `mosh`, `scp`, `rsync`, `sftp`, `nc`, `ncat`, `netcat`, `telnet`, `ftp`, `ping`, `traceroute`, `tracepath`, `mtr`, `dig`, `nslookup`, `host`, `whois`, `nmap`, `socat`, and `openssl s_client -connect`. The first host of such a tool counts even without a dot, such as an SSH config alias.
@@ -283,7 +283,7 @@ Suggested workflow:
 | Project config ignored | Trust the project in Pi or use global config. ProtectMe does not read untrusted `.pi/protectme.json`. |
 | Prompt unavailable | Use Pi TUI mode for confirmation prompts, or edit config manually. Repeated attempts fail closed without UI confirmation. |
 | Direct shell command was not blocked | Run commands through Pi `!`/`!!`; commands outside Pi are outside ProtectMe's boundary. |
-| Unsupported CLI was not blocked | ProtectMe v1 covers `curl`, `wget`, `http`, and `https`; use OS/container controls for other network tools. |
+| Unlisted CLI was not blocked | ProtectMe checks recognizable destinations in the command text but cannot see connections the program makes on its own. Use OS or container network controls for full coverage. |
 | Need a temporary bypass | Set project config to `{ "mode": "allow" }`, then switch back to `block` when finished. |
 | Want a clean smoke test | Run `pi --no-extensions -e .` from this repository. |
 

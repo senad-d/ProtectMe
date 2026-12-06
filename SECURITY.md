@@ -19,7 +19,8 @@ ProtectMe currently:
 - inspects supported Pi user bash commands typed with `!` or `!!` for the same request-making commands,
 - finds those commands behind listed wrappers (such as `sudo`, `env`, `nohup`, `stdbuf`, `timeout`), inside shell structure (subshells, groups, substitutions, `if`/`for`/`while`/`case`, background jobs), and inside command strings (`sh -c`, `bash -c`, `eval`, `watch`, `runuser -c`),
 - fails closed, with no approval prompt, when a supported CLI name appears where it cannot be parsed (an unlisted wrapper such as `xargs`, text piped or redirected to another program, an alias, variable, or trap),
-- checks destinations in every other bash command: URLs with a scheme, IPv4 addresses, `user@host:path` remotes, and the host arguments of listed networking tools such as `ssh`, `scp`, `nc`, and `ping`,
+- checks destinations in other bash commands: URLs with a scheme, IPv4 addresses, `user@host:path` remotes, and the host arguments of listed networking tools such as `ssh`, `scp`, `nc`, and `ping`,
+- excludes local `file://` and `unix://` URLs and Godot's local `res://` and `user://` paths from generic URL detection; unrecognized schemes are still checked,
 - fails closed when the request host comes from a shell variable or command substitution, and when the command name itself comes from a shell expansion or glob,
 - ignores file/content tools such as `read`, `write`, and `edit` even if their inputs contain URLs,
 - includes a small built-in starter allow list for local development and common developer sites,
@@ -34,7 +35,7 @@ ProtectMe currently:
 ProtectMe does not:
 
 - guard shell commands executed outside Pi's `bash` tool-call or `user_bash` event flow,
-- parse the options of network CLIs beyond `curl`, `wget`, `http`, and `https`; in other programs it only finds destinations written as a URL, an IPv4 address, or the host argument of a listed networking tool,
+- fully parse options for every network CLI; outside `curl`, `wget`, `http`, and `https`, it relies on recognizable destinations in the command text and host arguments of listed networking tools,
 - see a destination that is built from pieces, decoded at run time, or read from a file or environment variable,
 - guard a supported CLI that never appears by name on the command line, such as one called from a script file, decoded at run time, or run from a renamed binary,
 - execute shell commands itself,

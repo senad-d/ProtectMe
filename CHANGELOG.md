@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.3 - Unreleased
+
+- Fixed false network destination detections for Godot's local `res://` and `user://` paths. Other URL schemes, including unrecognized ones, continue to be checked by the generic scanner.
+
 ## 0.2.2 - 2026-11-28
 
 Security: closes a network guard bypass reported for 0.2.1. A supported CLI outside plain command position produced no request candidate, so the command ran unchecked. Examples: `(curl ...)`, `{ curl ...; }`, `if ...; then curl ...; fi`, `nohup curl ...`, `echo <url> | xargs curl`, `for u in <url>; do curl "$u"; done`.
