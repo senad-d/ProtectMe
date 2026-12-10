@@ -15,6 +15,7 @@ import {
   handleNetworkGuardToolCall,
   handleNetworkGuardUserBash,
   PROTECTME_GUIDANCE_CUSTOM_MESSAGE_TYPE,
+  PROTECTME_READY_EVENT,
   PROTECTME_SESSION_CONFIG_ENV,
   PROTECTME_SESSION_READS_ALL_CHOICE,
   registerNetworkGuardEvents,
@@ -846,6 +847,22 @@ test("registration wires session reset and tool_call handling", async () => {
     fake.loggedAttempts.map((attempt) => attempt.attempt),
     [1, 2, 1],
   );
+});
+
+test("session_start announces a started guard on pi.events, and a failed start announces nothing", async () => {
+  const emitted = [];
+  const fakePi = { ...createFakePi(), events: { emit: (name, data) => emitted.push([name, data]) } };
+  const fake = createFakeDependencies(buildConfigResult());
+  registerNetworkGuardEvents(fakePi, fake.dependencies);
+
+  await fakePi.handlers.session_start({}, createFakeContext());
+  assert.deepEqual(emitted, [[PROTECTME_READY_EVENT, {}]]);
+
+  fake.dependencies.loadConfig = async () => {
+    throw new Error("config unreadable");
+  };
+  await assert.rejects(fakePi.handlers.session_start({}, createFakeContext()), /config unreadable/u);
+  assert.equal(emitted.length, 1);
 });
 
 test("registration wires user_bash handling", async () => {

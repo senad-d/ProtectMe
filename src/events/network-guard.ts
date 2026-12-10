@@ -63,6 +63,8 @@ export const PROTECTME_SESSION_READS_ALL_CHOICE = "Allow all read-only requests 
 // Names a JSON file ({ allowList, denyList }) that holds the session lists, so several sessions can share them.
 export const PROTECTME_SESSION_CONFIG_ENV = "PROTECTME_SESSION_CONFIG";
 export const PROTECTME_BLOCKED_EVENT = "herdr:blocked";
+/** Emitted on `pi.events` once the session's config is loaded. A failed start never emits it. */
+export const PROTECTME_READY_EVENT = "protectme:ready";
 
 const PROMPT_SCOPE_LABELS = { once: "once", session: "for session", project: "for project", global: "globally" } as const;
 const BLOCKED_EVENT_COMMAND_MAX_LENGTH = 4000;
@@ -270,7 +272,11 @@ export function registerNetworkGuardEvents(
 ): NetworkGuardState {
   const state = createNetworkGuardState();
 
-  pi.on("session_start", (_event, ctx) => handleNetworkGuardSessionStart(ctx, state, dependencies));
+  pi.on("session_start", async (_event, ctx) => {
+    await handleNetworkGuardSessionStart(ctx, state, dependencies);
+    // Pi hides a throwing session_start from other extensions: this is an orchestrator's only proof that the guard started.
+    pi.events?.emit(PROTECTME_READY_EVENT, {});
+  });
   pi.on("session_shutdown", (_event, ctx) => handleNetworkGuardSessionShutdown(ctx));
   pi.on("tool_call", (event, ctx) => handleNetworkGuardToolCall(event, ctx, state, dependencies));
   pi.on("user_bash", (event, ctx) => handleNetworkGuardUserBash(event, ctx, state, dependencies));
