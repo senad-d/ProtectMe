@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0 - Unreleased
+
+- Bumped the package and lockfile version to 0.3.0.
+- ProtectMe emits `protectme:ready` on `pi.events` with `{}` after session startup loads config and updates status. A failed startup does not emit it.
+
 ## 0.2.3 - Unreleased
 
 - Fixed false network destination detections for Godot's local `res://` and `user://` paths. Other URL schemes, including unrecognized ones, continue to be checked by the generic scanner.

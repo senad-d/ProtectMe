@@ -214,6 +214,8 @@ The list shows the four deny choices first, so the cursor starts on `Deny once`.
 
 Other extensions can follow the prompt: ProtectMe emits `herdr:blocked` on `pi.events` with `{ active: true, id, label, guard }` when the prompt opens and `{ active: false, id }` when it closes. `guard` holds the command with secrets redacted, the hosts, the reason, the saved entry and the choice labels.
 
+ProtectMe also emits `protectme:ready` on `pi.events` with `{}` after each successful session startup loads config and updates status. Subscribe before startup to observe it; a failed startup emits nothing. This signals that the guard initialized, not that any particular request is allowed.
+
 ---
 
 ## Commands and Tools
