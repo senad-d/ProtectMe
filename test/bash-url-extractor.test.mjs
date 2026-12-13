@@ -489,6 +489,21 @@ test("local path schemes such as Godot's res:// and user:// name no destination"
   }
 });
 
+test("reserved .test, .invalid, and .localhost names are checked in both generic and request commands", () => {
+  for (const [command, hosts] of [
+    ["docker build --build-arg SITE_ORIGIN=https://site.test .", ["site.test"]],
+    ["ssh box.localhost", ["box.localhost"]],
+    ["git clone https://repo.invalid/project", ["repo.invalid"]],
+    ["curl https://site.test", ["site.test"]],
+  ]) {
+    assert.deepEqual(
+      extractBashNetworkRequestCandidates(command).map((candidate) => candidate.host),
+      hosts,
+      command,
+    );
+  }
+});
+
 test("a destination written with a shell expansion fails closed as unsupported", () => {
   for (const command of ["ssh $HOST", "nc $TARGET 80", "git clone https://$HOST/repo.git", "python3 app.py --url https://$HOST/api", 'node -e "fetch(`https://${H}/x`)"']) {
     const unsupported = extractBashNetworkRequestCandidates(command).filter((candidate) => candidate.unsupportedReason);

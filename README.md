@@ -241,7 +241,7 @@ Destinations in any other command are checked too, whichever program runs:
 - A `user@host:path` remote, such as `git@host:team/repo.git`.
 - The host argument of a networking tool: `ssh`, `mosh`, `scp`, `rsync`, `sftp`, `nc`, `ncat`, `netcat`, `telnet`, `ftp`, `ping`, `traceroute`, `tracepath`, `mtr`, `dig`, `nslookup`, `host`, `whois`, `nmap`, `socat`, and `openssl s_client -connect`. The first host of such a tool counts even without a dot, such as an SSH config alias.
 
-These follow the same allow list, deny list, and approval prompt as a guarded CLI. A destination written with a shell variable (`ssh $HOST`, `git clone https://$HOST/repo`) is blocked outright.
+These follow the same allow list, deny list, and approval prompt as a guarded CLI. Reserved suffixes such as `.test`, `.invalid`, and `.localhost` do not exempt a destination. If a fixture URL (for example, in a Docker build argument) triggers a block, approve just that host once or add it to the trusted project’s allow list if you need it regularly. A destination written with a shell variable (`ssh $HOST`, `git clone https://$HOST/repo`) is blocked outright.
 
 ProtectMe finds a guarded CLI in these places and checks its host like a plain command:
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1 - Unreleased
+
+- Documented how to approve fixture URLs without exempting reserved hostnames from the network policy. Added regression tests for `.test`, `.invalid`, and `.localhost` destinations.
+
 ## 0.3.0 - Unreleased
 
 - Bumped the package and lockfile version to 0.3.0.
