@@ -1,0 +1,50 @@
+# What Mission's agents need to know about this project. Keep it current: a plan that
+# changes the stack, a command, a port or an area changes this file in the same delivery.
+version: 1
+purpose: ProtectMe is a Pi extension that helps developers control network access in their coding sessions.
+stack:
+  - TypeScript 6.0.3 (ES2022 target)
+  - JavaScript ESM (tests and scripts)
+  - Node.js >=22.19.0 (CI uses 22.19.0)
+  - Pi 1.8.0 (lockfile; published Pi peer dependencies are unpinned)
+# install, start, test, test_one, lint, build: each a command that was run and works.
+commands:
+  install: npm ci --ignore-scripts
+  start: npm run dev
+  test: npm run test
+  test_one: node --test test/host-matcher.test.mjs
+  lint: npm run lint
+# The development command opens a terminal UI, not a local server.
+ports: {}
+areas:
+  - id: network-guard
+    paths: [src/config/, src/events/, src/logging/, src/policy/, src/constants.ts, src/extension.ts]
+    agent: backend
+  - id: configuration-panel
+    paths: [src/ui/]
+    agent: frontend
+  - id: tests
+    paths: [test/]
+    agent: backend
+  - id: tooling
+    paths: [.github/, .githooks/, .gitignore, dev-shims/, scripts/, package.json, package-lock.json, eslint.config.js, tsconfig.json, sonar-project.properties, trivy_scan.sh]
+    agent: devops
+  - id: documentation
+    paths: [.mission/project.yaml, AGENTS.md, README.md, CONTRIBUTING.md, SECURITY.md, CODE_OF_CONDUCT.md, CHANGELOG.md, LICENSE, docs/, img/, specs/]
+    agent: writer
+checks:
+  - name: lint
+    command: npm run lint
+    covers: [src/, test/, scripts/, dev-shims/, .github/, docs/, specs/, package.json, package-lock.json, eslint.config.js, tsconfig.json, README.md, CONTRIBUTING.md, SECURITY.md, CHANGELOG.md, .gitignore]
+  - name: tests
+    command: npm run test
+    covers: [src/, test/, package.json, scripts/check-package-contents.mjs, .github/workflows/ci.yml, .github/workflows/sonar.yml, sonar-project.properties, specs/, README.md, docs/manual-smoke-test.md]
+  - name: package-contents
+    command: npm run check:pack
+    covers: [package.json, scripts/check-package-contents.mjs, src/, docs/, README.md, LICENSE, SECURITY.md, CHANGELOG.md, tsconfig.json]
+  - name: coverage
+    command: npm run test:coverage
+    covers: [src/, test/, package.json, scripts/check-package-contents.mjs, .github/workflows/ci.yml, .github/workflows/sonar.yml, sonar-project.properties, specs/, README.md, docs/manual-smoke-test.md, scripts/run-test-coverage.mjs]
+  - name: pre-commit
+    command: ./.githooks/pre-commit
+    covers: [.githooks/pre-commit, src/, test/, scripts/, dev-shims/, .github/, docs/, specs/, package.json, package-lock.json, eslint.config.js, tsconfig.json, README.md, CONTRIBUTING.md, SECURITY.md, CHANGELOG.md, .gitignore]

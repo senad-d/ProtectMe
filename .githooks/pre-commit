@@ -1,0 +1,3 @@
+#!/bin/sh
+
+npm run lint && exec node --test test/host-matcher.test.mjs
