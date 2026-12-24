@@ -83,8 +83,8 @@
 ## 7. Security and privacy
 
 - Shell execution: ProtectMe does not execute shell commands itself.
-- File access/mutation: ProtectMe writes only its config files and blocked-attempt log.
-- Network access: ProtectMe does not make network calls.
+- File access/mutation: ProtectMe writes only its config files, its blocked-attempt log, and, since 0.4.0, its threat feed cache.
+- Network access: ProtectMe does not make network calls. Since 0.4.0 the one exception is the download of threat feeds, which is off until the user turns it on.
 - Credentials/secrets: no credentials required.
 - Telemetry/retention: no telemetry; blocked logs remain project-local.
 - User confirmations: repeated blocked host attempts can prompt in UI-capable mode and require a project/global save-target choice before writing config.

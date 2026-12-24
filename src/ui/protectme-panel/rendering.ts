@@ -75,7 +75,32 @@ export function buildProtectMePanelSettings(
       kind: "action",
       action: "showRecentBlockedHosts",
     },
+    {
+      label: "Threat feeds",
+      value: isThreatFeedsEnabled(state) ? "ON" : "OFF",
+      description: buildThreatFeedsDescription(state),
+      kind: "toggle",
+      action: "toggleThreatFeeds",
+    },
   ];
+}
+
+export function isThreatFeedsEnabled(state: ProtectMePanelState): boolean {
+  return state.config.effective.threatFeeds?.enabled === true;
+}
+
+function buildThreatFeedsDescription(state: ProtectMePanelState): string {
+  if (!isThreatFeedsEnabled(state)) return "Enter turns on downloaded lists of known bad hosts in global config.";
+
+  const status = state.threatFeeds;
+  if (status?.updatedAt == null) return "No list on disk yet. Enter turns the feeds off in global config.";
+
+  const failed = status.sources.filter((feedSource) => feedSource.error !== undefined).length;
+  const sourceLabel = failed === 1 ? "source" : "sources";
+  const failures = failed > 0 ? ` • ${failed} ${sourceLabel} failed` : "";
+  const age = status.stale ? " • out of date" : "";
+
+  return `${status.entryCount} known bad hosts • updated ${status.updatedAt.slice(0, 16).replace("T", " ")} UTC${age}${failures} • Enter turns off.`;
 }
 
 export function buildProtectMePanelInfoSettings(state: ProtectMePanelState): ProtectMePanelSetting[] {
@@ -320,6 +345,7 @@ function styleSettingLabel(label: string, selected: boolean, theme: ProtectMePan
 }
 
 function styleSettingValue(value: string, setting: ProtectMePanelSetting, theme: ProtectMePanelTheme): string {
+  if (setting.kind === "toggle") return theme.fg(value === "ON" ? "success" : "dim", value);
   if (setting.kind === "mode" && value === "allow") return theme.fg("success", value);
   if (setting.kind === "mode" && value === "block") return theme.fg("warning", value);
   if (setting.kind === "target") return theme.fg("accent", value);

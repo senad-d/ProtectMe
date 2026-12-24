@@ -3,7 +3,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 export {
   SUPPORTED_BASH_NETWORK_CLIS,
   extractBashNetworkRequestCandidates,
-  extractToolCallNetworkRequestCandidates,
+  parseBashSegmentWords,
   splitBashCommandSegments,
   tokenizeBashSegment,
 } from "./bash-url-extractor.ts";
@@ -15,12 +15,15 @@ export {
   buildProtectMePromptDeniedBlockReason,
   buildProtectMePromptErrorBlockReason,
   buildProtectMePromptUnavailableBlockReason,
+  buildProtectMeProtectedFileBlockReason,
+  buildProtectMeThreatListedBlockReason,
   buildProtectMeUnsupportedNetworkOptionBlockReason,
 } from "./block-message.ts";
 export {
   buildPublicSuffixHostWarning,
   isChildSubdomainHostKind,
   isExactOnlyHostKind,
+  isIcannPublicSuffixDnsHost,
   isPublicSuffixDnsHost,
   isSingleLabelDnsHost,
   normalizeHostInput,
@@ -31,9 +34,13 @@ export {
   matchAllowedHost,
   normalizeAllowListEntries,
 } from "./host-matcher.ts";
+export { isIpInRange, overlapsNonPublicRange, parseCidr, parseIpAddress } from "./ip-ranges.ts";
+export { extractPowerShellNetworkRequestCandidates } from "./powershell-scan.ts";
 export { suggestCleanAllowListEntry } from "./prompt-suggestion.ts";
+export { findProtectedFileInCommand, findProtectedFileInToolInput } from "./protected-files.ts";
+export { extractToolCallNetworkRequestCandidates } from "./tool-call-requests.ts";
 export { isReadOnlyRequest } from "./read-only-request.ts";
-export type { BashNetworkRequestCandidate, SupportedBashNetworkCli } from "./bash-url-extractor.ts";
+export type { BashNetworkRequestCandidate, BashRedirection, BashSegmentWords, SupportedBashNetworkCli } from "./bash-url-extractor.ts";
 export type {
   HostNormalizationResult,
   HostNormalizationWarning,
@@ -41,7 +48,9 @@ export type {
   NormalizedHostKind,
 } from "./host-normalization.ts";
 export type { HostMatchResult, NormalizedAllowListEntry, NormalizedAllowListResult } from "./host-matcher.ts";
+export type { IpAddress, IpRange } from "./ip-ranges.ts";
 export type { CleanPromptSuggestion, PromptSuggestionSource } from "./prompt-suggestion.ts";
+export type { ProtectedFile, ProtectedFileContext, ProtectedFileMatch } from "./protected-files.ts";
 
 /**
  * Register the ProtectMe policy helper module with the composition root.

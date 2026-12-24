@@ -1,4 +1,6 @@
+import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
+import { basename, dirname, resolve } from "node:path";
 
 import { getAgentDir as getPiAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
@@ -10,6 +12,7 @@ import {
   mutateProjectProtectMeConfig,
   mutateProtectMeConfigFile,
   readProtectMeConfigSource,
+  resolveProtectMeConfigPaths,
   selectProtectMeConfigEditSource,
   type ParsedProtectMeConfig,
   type ProtectMeConfigFile,
@@ -34,14 +37,30 @@ import {
   buildProtectMePromptDeniedBlockReason,
   buildProtectMePromptErrorBlockReason,
   buildProtectMePromptUnavailableBlockReason,
+  buildProtectMeProtectedFileBlockReason,
+  buildProtectMeThreatListedBlockReason,
   buildProtectMeUnsupportedNetworkOptionBlockReason,
   extractBashNetworkRequestCandidates,
   extractToolCallNetworkRequestCandidates,
+  findProtectedFileInCommand,
+  findProtectedFileInToolInput,
+  isIcannPublicSuffixDnsHost,
   isReadOnlyRequest,
   matchAllowedHost,
+  normalizeAllowListEntries,
+  normalizeHostInput,
   suggestCleanAllowListEntry,
   type BashNetworkRequestCandidate,
+  type ProtectedFile,
+  type ProtectedFileContext,
+  type ProtectedFileMatch,
 } from "../policy/index.ts";
+import {
+  getDefaultThreatFeedService,
+  resolveThreatFeedCachePath,
+  resolveThreatFeedSummaryPath,
+  type ThreatFeedService,
+} from "../threat/feed-store.ts";
 import {
   clearProtectMeSessionStatusFromContext,
   syncProtectMeSessionStatusFromContext,
@@ -73,6 +92,9 @@ let blockedPromptCounter = 0;
 export const PROTECTME_GUIDANCE_CUSTOM_MESSAGE_TYPE = "protectme-guidance";
 
 const PROTECTME_USER_BASH_LOG_TOOL_NAME = "user_bash";
+const SHELL_TOOL_NAMES = new Set(["bash", "powershell"]);
+// Tools that only read. A read of a ProtectMe file changes nothing.
+const READ_ONLY_TOOL_NAMES = new Set(["read", "grep", "find", "ls"]);
 const PROTECTME_PROMPT_ERROR_NOTIFICATION = [
   "ProtectMe blocked this repeated network request because the confirmation prompt failed.",
   "No config was changed; update the allow list manually before retrying.",
@@ -84,6 +106,8 @@ export interface NetworkGuardState {
   session: ProtectMeConfigFile;
   // The user allowed every read-only request for this session (session reads "ask").
   sessionReadsAll: boolean;
+  // A failed log write was reported to the user. It is reported once per session.
+  logFailureReported: boolean;
 }
 
 export interface NetworkGuardGuidanceOptions {
@@ -108,6 +132,8 @@ export interface NetworkGuardDependencies {
   emitBlocked(event: unknown): void;
   // The session-reads mode; defaults to the PROTECTME_SESSION_READS environment variable.
   getSessionReads?(): string | undefined;
+  // Known bad hosts from the downloaded threat feeds. Absent: no feed is consulted.
+  threatFeeds?: ThreatFeedService;
 }
 
 export interface ToolCallBlockResult {
@@ -193,6 +219,7 @@ export function createNetworkGuardState(): NetworkGuardState {
     blockedHostAttempts: new Map(),
     session: {},
     sessionReadsAll: false,
+    logFailureReported: false,
   };
 }
 
@@ -200,6 +227,7 @@ export function resetNetworkGuardSessionState(state: NetworkGuardState): void {
   state.blockedHostAttempts.clear();
   state.session = {};
   state.sessionReadsAll = false;
+  state.logFailureReported = false;
 }
 
 function sessionReadsMode(dependencies: NetworkGuardDependencies): SessionReadsMode {
@@ -263,6 +291,7 @@ export function createDefaultNetworkGuardDependencies(pi: ExtensionAPI): Network
         // A failing listener must not change the ProtectMe decision.
       }
     },
+    threatFeeds: getDefaultThreatFeedService(),
   };
 }
 
@@ -277,7 +306,7 @@ export function registerNetworkGuardEvents(
     // Pi hides a throwing session_start from other extensions: this is an orchestrator's only proof that the guard started.
     pi.events?.emit(PROTECTME_READY_EVENT, {});
   });
-  pi.on("session_shutdown", (_event, ctx) => handleNetworkGuardSessionShutdown(ctx));
+  pi.on("session_shutdown", (_event, ctx) => handleNetworkGuardSessionShutdown(ctx, dependencies));
   pi.on("tool_call", (event, ctx) => handleNetworkGuardToolCall(event, ctx, state, dependencies));
   pi.on("user_bash", (event, ctx) => handleNetworkGuardUserBash(event, ctx, state, dependencies));
 
@@ -293,10 +322,40 @@ export async function handleNetworkGuardSessionStart(
 
   const config = await dependencies.loadConfig(buildNetworkGuardConfigLoadInput(ctx, dependencies));
   syncProtectMeSessionStatusFromContext(ctx, config);
+  // The download runs beside the session: a slow or failing feed host must not delay or fail the start.
+  void refreshThreatFeedsForSession(ctx, config, dependencies);
 }
 
-export function handleNetworkGuardSessionShutdown(ctx: NetworkGuardContextLike): void {
+export function handleNetworkGuardSessionShutdown(ctx: NetworkGuardContextLike, dependencies?: Pick<NetworkGuardDependencies, "threatFeeds">): void {
+  dependencies?.threatFeeds?.stop();
   clearProtectMeSessionStatusFromContext(ctx);
+}
+
+// Downloads the threat feeds when they are due, and tells the user when a source failed or no current data exists.
+export async function refreshThreatFeedsForSession(
+  ctx: NetworkGuardContextLike,
+  config: ProtectMeConfigLoadResult,
+  dependencies: NetworkGuardDependencies,
+): Promise<void> {
+  const settings = config.effective.threatFeeds;
+  const service = dependencies.threatFeeds;
+  if (!settings?.enabled || !service) return;
+
+  try {
+    const agentDir = readAgentDir(config, dependencies);
+    const summary = await service.refreshIfStale(settings, agentDir);
+    const failed = (summary?.sources ?? []).filter((feedSource) => feedSource.error !== undefined);
+    if (failed.length > 0) {
+      const names = failed.map((feedSource) => `${feedSource.name}: ${feedSource.error}`).join("; ");
+      notifyUser(ctx, `ProtectMe threat feeds: ${failed.length} of ${summary?.sources.length ?? 0} sources failed to update (${names}). Their last good lists stay in use.`);
+      return;
+    }
+    if ((await service.status(settings, agentDir)).stale) {
+      notifyUser(ctx, "ProtectMe threat feeds are on, but no current list is on disk. Known bad hosts are not refused until a refresh succeeds.");
+    }
+  } catch {
+    // A failed refresh must not affect the session: the allow list still applies.
+  }
 }
 
 export async function handleNetworkGuardToolCall(
@@ -308,17 +367,27 @@ export async function handleNetworkGuardToolCall(
   const toolCallEvent = parseToolCallEvent(event);
   if (!toolCallEvent) return undefined;
 
+  const protectedFile = findProtectedFileReference(toolCallEvent, ctx, dependencies);
   const candidates = extractToolCallNetworkRequestCandidates(toolCallEvent.toolName, toolCallEvent.input);
+  // A request ProtectMe cannot inspect is refused below with the reason that names the option, as in
+  // "curl --config .curlrc". Every other call that names a protected file stops here, before any prompt.
+  if (protectedFile && !candidates.some((candidate) => candidate.unsupportedReason)) return blockProtectedFileCall(ctx, protectedFile);
   if (candidates.length === 0) return undefined;
 
   const decision = await guardNetworkRequests(toolCallEvent, candidates, ctx, state, dependencies, sessionReadsMode(dependencies));
-  if (decision?.action !== "block") return undefined;
+  if (decision?.action !== "block") return protectedFile ? blockProtectedFileCall(ctx, protectedFile) : undefined;
   if (decision.firstAttemptGuidance) dependencies.sendGuidance(decision.firstAttemptGuidance, { deliverAs: "steer" });
 
   return {
     block: true,
     reason: decision.reason,
   };
+}
+
+function blockProtectedFileCall(ctx: NetworkGuardContextLike, protectedFile: ProtectedFileMatch): ToolCallBlockResult {
+  notifyUser(ctx, `ProtectMe blocked an agent change to ${protectedFile.description}.`);
+
+  return { block: true, reason: buildProtectMeProtectedFileBlockReason(protectedFile.reference, protectedFile.description) };
 }
 
 export async function handleNetworkGuardUserBash(
@@ -388,7 +457,55 @@ function readProjectTrusted(ctx: NetworkGuardContextLike): boolean {
   return ctx.isProjectTrusted();
 }
 
-// Decides one command's network requests and logs the outcome. Null: every request goes to a listed host, or mode is "allow".
+// The agent must not switch its own guard off. A file tool that targets a ProtectMe file is refused, and so is a
+// shell command that names one outside a plain read. The user's own "!" commands are not checked.
+function findProtectedFileReference(
+  event: ToolCallEventLike,
+  ctx: NetworkGuardContextLike,
+  dependencies: NetworkGuardDependencies,
+): ProtectedFileMatch | null {
+  if (READ_ONLY_TOOL_NAMES.has(event.toolName)) return null;
+
+  const context = buildProtectedFileContext(ctx, dependencies);
+  if (!SHELL_TOOL_NAMES.has(event.toolName)) return findProtectedFileInToolInput(event.input, context);
+
+  return findProtectedFileInCommand(extractCommandForLog(event.input), context, event.toolName === "powershell" ? "powershell" : "bash");
+}
+
+function buildProtectedFileContext(ctx: NetworkGuardContextLike, dependencies: NetworkGuardDependencies): ProtectedFileContext {
+  const paths = resolveProtectMeConfigPaths(buildNetworkGuardConfigLoadInput(ctx, dependencies));
+  const threatCachePath = resolveThreatFeedCachePath(paths.agentDir);
+  const sessionConfigPath = process.env[PROTECTME_SESSION_CONFIG_ENV];
+  const files: ProtectedFile[] = [
+    { path: paths.globalConfigPath, description: "ProtectMe's global config" },
+    { path: paths.projectConfigPath, description: "ProtectMe's project config" },
+    { path: paths.blockedAttemptLogPath, description: "ProtectMe's request log" },
+    { path: threatCachePath, description: "ProtectMe's threat feed cache" },
+    { path: resolveThreatFeedSummaryPath(threatCachePath), description: "ProtectMe's threat feed cache" },
+  ];
+  if (sessionConfigPath) files.push({ path: resolve(sessionConfigPath), description: "ProtectMe's session lists" });
+
+  return { cwd: ctx.cwd, homeDir: dependencies.getHomeDir(), files, resolveLink: resolveLinkedPath };
+}
+
+// The real path of a file, or of its directory when the file does not exist yet.
+function resolveLinkedPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    try {
+      return resolve(realpathSync(dirname(path)), basename(path));
+    } catch {
+      return path;
+    }
+  }
+}
+
+function readAgentDir(config: ProtectMeConfigLoadResult, dependencies: NetworkGuardDependencies): string {
+  return config.paths.agentDir ?? dependencies.getAgentDir();
+}
+
+// Decides one command's network requests and logs the outcome. Null: nothing stands in the way of the command.
 async function guardNetworkRequests(
   event: ToolCallEventLike,
   candidates: BashNetworkRequestCandidate[],
@@ -398,8 +515,6 @@ async function guardNetworkRequests(
   sessionReads: SessionReadsMode,
 ): Promise<NetworkGuardDecision | null> {
   const config = await dependencies.loadConfig(buildNetworkGuardConfigLoadInput(ctx, dependencies));
-  if (config.effective.mode === "allow") return null;
-
   const decision = await decideNetworkRequests(event, candidates, ctx, config, state, dependencies, sessionReads);
   if (!decision) return null;
 
@@ -410,9 +525,21 @@ async function guardNetworkRequests(
       logRequestAttempt(event, ctx, config, candidate, state.blockedHostAttempts.get(candidate.host) ?? 1, dependencies, decision.outcome),
     );
   }
-  await logged;
+  try {
+    await logged;
+  } catch (error) {
+    // The decision stands without its log line: a read-only project or a full disk must not turn a block into an error.
+    reportLogFailure(ctx, state, error);
+  }
 
   return decision;
+}
+
+function reportLogFailure(ctx: NetworkGuardContextLike, state: NetworkGuardState, error: unknown): void {
+  if (state.logFailureReported) return;
+
+  state.logFailureReported = true;
+  notifyUser(ctx, `ProtectMe could not write its request log: ${error instanceof Error ? error.message : String(error)}`);
 }
 
 async function decideNetworkRequests(
@@ -426,12 +553,16 @@ async function decideNetworkRequests(
 ): Promise<NetworkGuardDecision | null> {
   const session = await loadSessionLists(state);
 
-  // Deny wins: over the allow lists, and over every other request of the command.
+  // Deny wins: over the allow lists, over mode "allow", and over every other request of the command.
   const denyList = [...config.effective.denyList, ...(session.denyList ?? [])];
   const denied = candidates.find((candidate) => matchAllowedHost(candidate.host, denyList).allowed);
   if (denied) return buildDeniedDecision(denied, state);
 
   const allowList = [...config.effective.allowList, ...(session.allowList ?? [])];
+  const threatListed = await findThreatListedCandidate(candidates, allowList, config, dependencies);
+  if (threatListed) return buildThreatListedDecision(threatListed.candidate, threatListed.feed, state);
+  if (config.effective.mode === "allow") return null;
+
   const unlisted = candidates.filter(
     (candidate) => !matchAllowedHost(candidate.host, allowList).allowed && !isSessionRead(candidate, state, sessionReads),
   );
@@ -453,6 +584,47 @@ async function decideNetworkRequests(
   if (!hasPromptUI(ctx)) return buildPromptUnavailableDecision(first);
 
   return promptForBlockedRequest(event, ctx.ui, config, request, dependencies, state);
+}
+
+// A host on a threat feed is refused like a denied one, in both modes. Only an allow entry that names exactly
+// this host overrides the feed: an entry for a parent domain does not vouch for every host under it.
+async function findThreatListedCandidate(
+  candidates: BashNetworkRequestCandidate[],
+  allowList: string[],
+  config: ProtectMeConfigLoadResult,
+  dependencies: NetworkGuardDependencies,
+): Promise<{ candidate: BashNetworkRequestCandidate; feed: string } | null> {
+  const settings = config.effective.threatFeeds;
+  const service = dependencies.threatFeeds;
+  if (!settings?.enabled || !service) return null;
+
+  const agentDir = readAgentDir(config, dependencies);
+  const exactAllowEntries = new Set(
+    normalizeAllowListEntries(allowList)
+      .normalizedEntries.filter((entry) => entry.range === undefined)
+      .map((entry) => entry.host),
+  );
+
+  for (const candidate of candidates) {
+    if (candidate.unsupportedReason || exactAllowEntries.has(candidate.host)) continue;
+
+    // An unreadable cache answers nothing: the allow list still decides.
+    const match = await service.match(candidate.host, settings, agentDir).catch(() => null);
+    if (match) return { candidate, feed: match.feed };
+  }
+
+  return null;
+}
+
+function buildThreatListedDecision(candidate: BashNetworkRequestCandidate, feed: string, state: NetworkGuardState): BlockDecision {
+  incrementBlockedHostAttempt(state, candidate.host);
+
+  return {
+    action: "block",
+    outcome: "threat_listed",
+    candidates: [candidate],
+    reason: buildProtectMeThreatListedBlockReason(candidate.host, feed),
+  };
 }
 
 function buildDeniedDecision(candidate: BashNetworkRequestCandidate, state: NetworkGuardState): BlockDecision {
@@ -506,7 +678,7 @@ async function promptForBlockedRequest(
   const candidates = request.candidates.filter((candidate, index, all) => all.findIndex((other) => other.host === candidate.host) === index);
   const hosts = candidates.map((candidate) => candidate.host).join(", ");
   const saved = buildSavedEntries(candidates);
-  const scopes = buildPromptScopes(config);
+  const scopes = buildPromptScopes(config, candidates);
   const choices = buildPromptChoices(scopes);
   const options = [...choices.map((choice) => choice.label), ...(request.askReads ? [PROTECTME_SESSION_READS_ALL_CHOICE] : [])];
   const kind = request.readOnly ? "read-only network request" : "network request that sends data";
@@ -580,7 +752,10 @@ function buildSavedEntries(candidates: BashNetworkRequestCandidate[]): SavedEntr
 }
 
 // Project and global are offered only when that config can be written: not for an untrusted project, not for a broken file.
-function buildPromptScopes(config: ProtectMeConfigLoadResult): PromptScope[] {
+// A public suffix such as "co.uk" cannot be a list entry, so a choice for it cannot be saved at all.
+function buildPromptScopes(config: ProtectMeConfigLoadResult, candidates: BashNetworkRequestCandidate[]): PromptScope[] {
+  if (candidates.some((candidate) => isIcannPublicSuffixHost(candidate.host))) return ["once"];
+
   const scopes: PromptScope[] = ["once", "session"];
   if (buildProtectMeConfigEditSourceError(selectProtectMeConfigEditSource(config, "project")) === null) scopes.push("project");
   if (buildProtectMeConfigEditSourceError(selectProtectMeConfigEditSource(config, "global")) === null) scopes.push("global");
@@ -626,6 +801,12 @@ async function saveChoice(
   await dependencies.mutateGlobalConfig(config.paths, (current) => appendConfigListEntries(current, choice.list, entries));
 }
 
+function isIcannPublicSuffixHost(host: string): boolean {
+  const normalized = normalizeHostInput(host);
+
+  return normalized.host !== null && normalized.kind !== null && isIcannPublicSuffixDnsHost(normalized.host, normalized.kind);
+}
+
 function hasPromptUI(ctx: NetworkGuardContextLike): ctx is NetworkGuardContextLike & { ui: NetworkGuardPromptUI } {
   return ctx.hasUI === true && isPromptUI(ctx.ui);
 }
@@ -644,6 +825,17 @@ function notifyPromptUser(ui: NetworkGuardPromptUI, message: string): void {
     ui.notify?.(message, "error");
   } catch {
     // Notification failures must not replace the primary ProtectMe fail-closed decision.
+  }
+}
+
+// A warning for the user of a session with a UI. A session without one has nobody to tell.
+function notifyUser(ctx: NetworkGuardContextLike, message: string): void {
+  if (ctx.hasUI !== true || !isRecord(ctx.ui) || typeof ctx.ui.notify !== "function") return;
+
+  try {
+    (ctx.ui as unknown as Required<Pick<NetworkGuardPromptUI, "notify">>).notify(message, "warning");
+  } catch {
+    // A failing notification must not change the ProtectMe decision.
   }
 }
 

@@ -37,6 +37,10 @@ Inside the isolated Pi TUI session:
 10. Optional agent guard check: ask the agent to run `curl https://example.invalid/protectme-smoke`. ProtectMe should block before the command proceeds. Repeat the request: one prompt opens with the host, a `Saves:` line and eight choices (`Allow once` to `Deny globally`). Choose **Deny once**.
 11. Optional user bash guard check: run `!curl https://example.invalid/protectme-user-smoke`. ProtectMe should return a blocked bash result before the command proceeds. Repeat it and choose **Deny for session** in the prompt. Run it a third time: it is refused at once with "the host is on the deny list" and no prompt.
 12. Reopen `/protectme` and verify recent blocked hosts/counts refresh if an optional guard check was performed.
+13. Optional file protection check: ask the agent to add `example.invalid` to `.pi/protectme.json` with its write or edit tool. The call should be refused with "only the user changes it". Run `!cat .pi/protectme.json`; it should not be refused.
+14. Optional redirect check: ask the agent to run `curl -s https://github.com/robots.txt > robots.txt`. It should run: the redirection target is a file, not a host.
+15. Optional threat feed check: in `/protectme`, open `Threat feeds`, confirm `Save threat feeds on to global config`, close the panel, and reopen it after a few seconds. The row should read `ON` and its description should show an entry count and a download time. Ask the agent to run `curl https://transfer.sh/`; it should be refused with "listed by threat feed" and no prompt. Turn the feeds off again when done.
+16. Optional `powershell` tool check, on Windows only: ask the agent to run `Invoke-WebRequest https://example.invalid/protectme-ps` with the `powershell` tool. It should be blocked like the `curl` request, and so should `curl.exe -s https://example.invalid/protectme-ps2`. `Get-ChildItem | Select-String curl` should run, and `Remove-Item -Recurse .\.pi` should be refused with "only the user changes it".
 
 ## Evidence template
 
@@ -57,13 +61,15 @@ Use this template when recording a real isolated Pi TUI smoke run. Keep screensh
 - Agent `curl https://example.invalid/protectme-smoke` was blocked before execution: yes/no/not run
 - User `!curl https://example.invalid/protectme-user-smoke` was blocked before execution: yes/no/not run
 - Repeated-attempt prompt result, if run:
+- Agent edit of `.pi/protectme.json` was refused: yes/no/not run
+- Threat feeds downloaded and refused a listed host: yes/no/not run
 - Cleanup performed:
 - Blockers or unexpected behavior:
 ```
 
 ## Cleanup
 
-The optional guard check may create local runtime state under `.pi/agent/`, including `protectme_log.jsonl`. This path is gitignored and excluded from package contents. Delete it if you want a clean working tree:
+The optional guard check may create local runtime state under `.pi/agent/`, including `protectme_log.jsonl`. This path is gitignored and excluded from package contents. The threat feed check writes `protectme-threat-feeds.json` and `protectme-threat-feeds.meta.json` to `~/.pi/agent/` and sets `threatFeeds.enabled` in `~/.pi/agent/protectme.json`. Delete the project state if you want a clean working tree:
 
 ```bash
 rm -rf .pi/agent

@@ -51,3 +51,4 @@ Run these from the repository root. See the [project model](.mission/project.yam
 - [Implementation tasks](specs/spec-protectme-tasks.md) — original checklist and rationale for each task.
 - [TUI design standard](docs/configuration-tui-design-standard.md) — consult before changing the settings panel.
 - [Manual smoke test](docs/manual-smoke-test.md) — steps for exercising the panel and approval prompts.
+- [pi-mission plan](docs/pi-mission-plan.md) — changes pi-mission needs to use ProtectMe 0.4.0. Not part of the npm package.

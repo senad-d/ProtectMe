@@ -9,6 +9,7 @@ export {
   removeProtectMeConfigAllowListEntry,
   selectProtectMeConfigEditSource,
   setProtectMeConfigMode,
+  setProtectMeConfigThreatFeedsEnabled,
 } from "./config-edit.ts";
 export type { ProtectMeAllowListEntryEditPlan, ProtectMeConfigEditTarget } from "./config-edit.ts";
 export {
@@ -44,6 +45,8 @@ export {
 export {
   DEFAULT_PROTECTME_ALLOW_LIST,
   DEFAULT_PROTECTME_MODE,
+  DEFAULT_THREAT_FEED_REFRESH_HOURS,
+  DEFAULT_THREAT_FEED_SOURCES,
   PROTECTME_CONFIG_SOURCES,
   PROTECTME_CONFIG_STATUSES,
   PROTECTME_MODES,
@@ -52,6 +55,7 @@ export {
 export type { ProtectMeConfigPathInput, ProtectMeConfigPaths } from "./config-paths.ts";
 export type {
   EffectiveProtectMeConfig,
+  EffectiveThreatFeedsConfig,
   ParsedProtectMeConfig,
   ProtectMeConfig,
   ProtectMeConfigFile,
@@ -62,6 +66,8 @@ export type {
   ProtectMeConfigStatus,
   ProtectMeMode,
   ProtectMeModeSource,
+  ProtectMeThreatFeedSource,
+  ProtectMeThreatFeedsConfig,
 } from "./config-types.ts";
 
 /**

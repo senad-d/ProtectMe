@@ -10,6 +10,7 @@ import {
   removeProtectMeConfigAllowListEntry,
   selectProtectMeConfigEditSource,
   setProtectMeConfigMode,
+  setProtectMeConfigThreatFeedsEnabled,
 } from "../src/config/index.ts";
 
 test("config edit helpers select target sources and describe unsafe write targets", () => {
@@ -127,3 +128,22 @@ function buildInvalidConfigSource() {
     config: null,
   };
 }
+
+test("an address range is kept as a range when it is added, deduplicated, and removed", () => {
+  const validSource = buildParsedConfigSource("project", "valid", { allowList: [] });
+
+  assert.deepEqual(planProtectMeConfigAllowListAppend(validSource, " 172.17.0.1/12 "), { ok: true, entry: "172.16.0.0/12" });
+
+  const added = appendProtectMeConfigAllowListEntry({ allowList: ["example.com"] }, "172.16.0.0/12");
+  assert.deepEqual(added, { allowList: ["example.com", "172.16.0.0/12"] });
+  assert.deepEqual(appendProtectMeConfigListEntry(added, "allowList", "172.20.0.0/12"), added);
+  assert.deepEqual(removeProtectMeConfigAllowListEntry(added, "172.16.0.0/12"), { allowList: ["example.com"] });
+  assert.deepEqual(readProtectMeConfigSourceAllowListEntries(buildParsedConfigSource("project", "valid", added)), ["example.com", "172.16.0.0/12"]);
+});
+
+test("switching threat feeds keeps the other feed settings", () => {
+  assert.deepEqual(setProtectMeConfigThreatFeedsEnabled({ mode: "block" }, true), { mode: "block", threatFeeds: { enabled: true } });
+  assert.deepEqual(setProtectMeConfigThreatFeedsEnabled({ threatFeeds: { enabled: true, refreshHours: 6 } }, false), {
+    threatFeeds: { enabled: false, refreshHours: 6 },
+  });
+});

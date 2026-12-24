@@ -46,6 +46,14 @@ export function isPublicSuffixDnsHost(host: string, kind: NormalizedHostKind): b
   return detectPublicSuffix(host) === host;
 }
 
+// A suffix of the ICANN section such as "com" or "co.uk". Private-section suffixes such as "s3.amazonaws.com"
+// and "github.io" are also real hosts, so they stay usable as exact entries.
+export function isIcannPublicSuffixDnsHost(host: string, kind: NormalizedHostKind): boolean {
+  if (kind !== "dns") return false;
+
+  return detectPublicSuffix(host, false) === host;
+}
+
 export function buildPublicSuffixHostWarning(input: string): HostNormalizationWarning {
   return {
     input,
@@ -109,7 +117,7 @@ function stripPort(host: string): string {
 }
 
 function normalizeHostCandidate(input: string, hostCandidate: string): HostNormalizationResult {
-  const host = stripTrailingDots(stripIpv6Brackets(hostCandidate.trim().toLowerCase()));
+  const host = canonicalizeIpv6Host(stripTrailingDots(stripIpv6Brackets(hostCandidate.trim().toLowerCase())));
   const kind = classifyNormalizedHost(host);
   if (!kind) return buildHostNormalizationFailure(input, "invalid_host", "Host entry is not a valid DNS name, localhost, or IP address.");
 
@@ -125,6 +133,23 @@ function stripIpv6Brackets(host: string): string {
   if (host.startsWith("[") && host.endsWith("]")) return host.slice(1, -1);
 
   return host;
+}
+
+// One spelling per address: "0:0:0:0:0:0:0:1" is "::1", and the IPv4-mapped "::ffff:1.2.3.4" is the IPv4 host "1.2.3.4".
+function canonicalizeIpv6Host(host: string): string {
+  if (isIP(host) !== 6) return host;
+
+  const canonical = extractHostnameFromUrl(`http://[${host}]/`);
+  if (!canonical) return host;
+
+  const address = stripIpv6Brackets(canonical);
+  const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/u.exec(address);
+  if (!mapped) return address;
+
+  const high = Number.parseInt(mapped[1] ?? "0", 16);
+  const low = Number.parseInt(mapped[2] ?? "0", 16);
+
+  return `${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`;
 }
 
 function stripTrailingDots(host: string): string {
@@ -157,16 +182,18 @@ function isValidDnsHost(host: string): boolean {
   return true;
 }
 
+// An underscore is not allowed in a registered host name, but resolvers answer for names that hold one and
+// programs connect to them. A name ProtectMe refused to read would pass unchecked, so it counts as a host.
 function isValidDnsLabel(label: string): boolean {
   if (label.length < 1 || label.length > 63) return false;
 
-  return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(label);
+  return /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/u.test(label);
 }
 
-function detectPublicSuffix(host: string): string | null {
+function detectPublicSuffix(host: string, allowPrivateDomains = true): string | null {
   try {
     const result = parse(host, {
-      allowPrivateDomains: true,
+      allowPrivateDomains,
       detectIp: false,
       extractHostname: false,
       validateHostname: true,

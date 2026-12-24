@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -10,6 +10,7 @@ import {
   BLOCKED_ATTEMPT_LOG_RETENTION_DESCRIPTION,
   buildCommandSnippetMetadata,
   readRecentBlockedHosts,
+  redactSensitiveLogText,
 } from "../src/logging/blocked-attempt-log.ts";
 import { resolveProtectMeConfigPaths } from "../src/config/index.ts";
 
@@ -136,6 +137,78 @@ test("blocked-attempt log entries redact sensitive URL, header, cookie, and auth
     serializedLine,
     /password-one|password-two|password-three|password-four|bearer-secret|cookie-secret|api-secret|query-secret|query-key-secret/u,
   );
+});
+
+test("redaction covers credential headers, options, variables, JSON fields, and known token shapes", () => {
+  for (const [command, secret] of [
+    ["curl -H 'X-Auth-Token: header-secret' https://example.com", "header-secret"],
+    ['curl -H "PRIVATE-TOKEN: gitlab-secret" https://example.com', "gitlab-secret"],
+    ["curl --oauth2-bearer option-secret https://example.com", "option-secret"],
+    ["wget --password=wget-secret --user=bob https://example.com", "wget-secret"],
+    ["wget --http-password spaced-secret https://example.com", "spaced-secret"],
+    ['curl -d \'{"password":"json-secret","name":"kept"}\' https://example.com', "json-secret"],
+    ['curl -d "{\\"api_key\\":\\"escaped-secret\\"}" https://example.com', "escaped-secret"],
+    ["GITHUB_TOKEN=variable-secret curl https://example.com", "variable-secret"],
+    ['curl -F "api_key=form-secret" https://example.com', "form-secret"],
+    ['http POST example.com Authorization:"Bearer httpie-secret-value"', "httpie-secret-value"],
+    ["curl https://example.com/ghp_abcdefghijklmnopqrstuvwxyz0123456789", "ghp_abcdefghijklmnopqrstuvwxyz0123456789"],
+    ["echo AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLE"],
+    ["curl -u 'me:quoted secret words' https://example.com", "quoted secret words"],
+    ['curl --user "me:long secret" https://example.com', "long secret"],
+    ["DB_PASS=short-secret curl https://example.com", "short-secret"],
+    ['curl -d \'{"client_secret": [  "array-secret"]}\' https://example.com', "array-secret"],
+    ['curl "https://example.com/x?X-Amz-Signature=signed-secret&a=1"', "signed-secret"],
+    ['curl -b "sid=cookie-secret" https://example.com', "cookie-secret"],
+    ["curl --cookie sid=other-cookie https://example.com", "other-cookie"],
+    ["curl --cert client.pem:cert-secret https://example.com", "cert-secret"],
+    ["mysql -u me -pmysql-secret -h db.example", "mysql-secret"],
+    ["sshpass -p ssh-secret ssh me@h.example", "ssh-secret"],
+    ['$env:API_TOKEN = "ps-secret"; iwr https://example.com', "ps-secret"],
+    ['irm https://example.com -Headers @{ "X-Api-Key" = "hash-secret" }', "hash-secret"],
+    ["curl -H 'X: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV' https://example.com", "eyJhbGciOiJIUzI1NiJ9"],
+  ]) {
+    const redacted = redactSensitiveLogText(command);
+
+    assert.equal(redacted.includes(secret), false, command);
+    assert.match(redacted, /\[REDACTED\]/u, command);
+  }
+  assert.equal(
+    redactSensitiveLogText("curl -H 'Accept: application/json' -o out.json https://example.com/a?page=2"),
+    "curl -H 'Accept: application/json' -o out.json https://example.com/a?page=2",
+  );
+  assert.equal(redactSensitiveLogText('curl -d \'{"password":"json-secret","name":"kept"}\' x'), 'curl -d \'{"password":"[REDACTED]","name":"kept"}\' x');
+  // What is not a credential stays readable: a cookie file, a port, and an ordinary header.
+  for (const command of ["curl -b cookies.txt https://example.com", "ssh -p 2222 me@h.example", "curl -H 'X-Request-Id: 42' https://example.com", "ls -la && pwd"]) {
+    assert.equal(redactSensitiveLogText(command), command);
+  }
+});
+
+test("redaction of a very large repetitive command stays fast", () => {
+  for (const text of [`'"api_key":${" ".repeat(100000)}?'`, "token".repeat(60000), "--a".repeat(100000), 'x-key: "'.repeat(40000), "a=b&".repeat(80000), "?".repeat(200000), "eyJ-".repeat(60000), "mysql ".repeat(40000)]) {
+    const startedAt = performance.now();
+
+    redactSensitiveLogText(text);
+    assert.ok(performance.now() - startedAt < 3000, `${text.slice(0, 12)}… must redact in linear time`);
+  }
+});
+
+test("the log is not written through a symbolic link at its path", async () => {
+  const paths = createCasePaths("symlink");
+  const victimPath = join(dirname(paths.cwd), "victim.txt");
+  await mkdir(dirname(paths.blockedAttemptLogPath), { recursive: true });
+  await writeFile(victimPath, "untouched\n", "utf8");
+  await symlink(victimPath, paths.blockedAttemptLogPath);
+
+  await assert.rejects(appendBlockedAttemptLog(baseBlockedAttemptInput(paths)));
+  assert.equal(await readFile(victimPath, "utf8"), "untouched\n");
+});
+
+test("a new log file is readable by its owner only", { skip: process.platform === "win32" }, async () => {
+  const paths = createCasePaths("mode");
+
+  await appendBlockedAttemptLog(baseBlockedAttemptInput(paths));
+
+  assert.equal((await stat(paths.blockedAttemptLogPath)).mode & 0o077, 0);
 });
 
 test("command snippet metadata exposes truncation without file writes", () => {

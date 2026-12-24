@@ -1,4 +1,10 @@
-import { collectGenericDestinations, extractStaticHostPrefix } from "./generic-destination-scan.ts";
+import {
+  collectGenericDestinations,
+  collectSocketDeviceDestinations,
+  extractStaticHostPrefix,
+  hasExpandingHost,
+  UNSUPPORTED_NETWORK_OPTION_HOST,
+} from "./generic-destination-scan.ts";
 import { normalizeHostInput } from "./host-normalization.ts";
 
 export const SUPPORTED_BASH_NETWORK_CLIS = ["curl", "wget", "http", "https"] as const;
@@ -14,6 +20,33 @@ export interface BashNetworkRequestCandidate {
   segmentIndex: number;
   tokenIndex: number;
   unsupportedReason?: string;
+}
+
+// "2> errors.log", ">> out.txt", "< input", and "<<< text": where a command reads from or writes to.
+export interface BashRedirection {
+  // The operator with its file descriptor, as in "2>", ">>", "&>", "<<<" or "{fd}<".
+  operator: string;
+  // The word after the operator, without quotes. Empty when the segment ends at the operator.
+  target: string;
+}
+
+export interface BashSegmentWords {
+  // The command and its arguments, without redirections and without a trailing comment.
+  words: string[];
+  redirections: BashRedirection[];
+  // Where the trailing comment starts in the segment. The length of the segment when it has none.
+  commentStart: number;
+}
+
+interface BashCommandScan {
+  segments: string[];
+  hasPipeOrSubstitution: boolean;
+}
+
+interface HeredocStart {
+  delimiter: string;
+  // "<<-" takes the leading tabs off the body lines and off the line that ends the body.
+  stripsTabs: boolean;
 }
 
 interface CliInvocation {
@@ -63,9 +96,15 @@ interface TargetToken {
 
 interface BashSegmentScanState {
   currentSegment: string;
+  // The last character appended to currentSegment. Reading it from the string would flatten the string on every step.
+  lastCharacter: string;
   quote: BashQuote | null;
   escaped: boolean;
   skipNextCharacter: boolean;
+  // True from the first character of a word to the blank or operator that ends it. "#" starts a comment only outside a word.
+  inWord: boolean;
+  // True inside a comment. It ends at the line break, whatever quote or backslash it holds.
+  inComment: boolean;
 }
 
 interface BashTokenScanState {
@@ -87,7 +126,14 @@ type SimpleWrapperName = "chrt" | "doas" | "ionice" | "nohup" | "setsid" | "stdb
 type WrapperName = SimpleWrapperName | "command" | "env" | "exec" | "nice" | "runuser" | "sudo" | "time" | "timeout" | "watch";
 
 const SUPPORTED_CLI_SET = new Set<string>(SUPPORTED_BASH_NETWORK_CLIS);
-const HTTP_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT"]);
+// The file descriptor in front of a redirection: "2>", "&>", and "{name}>".
+const FILE_DESCRIPTOR_PATTERN = /^(?:\d+|&|\{\w+\})$/u;
+// HTTPie reads a first word of letters only as the method, a custom one such as PURGE included.
+const HTTPIE_METHOD_PATTERN = /^[A-Za-z]+$/u;
+// The wgetrc commands that name a proxy host. wget ignores case, "-" and "_" in a command name.
+const WGET_PROXY_HOST_COMMANDS = new Set(["httpproxy", "httpsproxy", "ftpproxy"]);
+const UNREADABLE_URL_UNSUPPORTED_REASON =
+  "the URL cannot be read as one host, and the program may read it another way. Write a plain URL with its host.";
 const NO_OPTIONS: ReadonlySet<string> = new Set();
 // Wrappers shaped "wrapper [options] [positionals] command args...". A wrongly skipped token leaves no
 // command in command position, so the uninspected-CLI check still blocks the segment.
@@ -185,11 +231,16 @@ const WRAPPER_COMMANDS = new Set<string>([
   "watch",
   ...SIMPLE_WRAPPER_RULES.keys(),
 ]);
-const UNSUPPORTED_NETWORK_OPTION_HOST = "unsupported static network option";
 const CURL_CONFIG_UNSUPPORTED_REASON = "curl config files can contain additional URLs or network options that ProtectMe cannot inspect safely.";
 const WGET_CONFIG_UNSUPPORTED_REASON = "wget config files can contain additional URLs or network options that ProtectMe cannot inspect safely.";
 const WGET_INPUT_FILE_UNSUPPORTED_REASON = "wget input files can contain additional URLs that ProtectMe cannot inspect safely.";
+const WGET_INPUT_METALINK_UNSUPPORTED_REASON = "wget metalink files can contain additional URLs that ProtectMe cannot inspect safely.";
+const WGET_SPAN_HOSTS_UNSUPPORTED_REASON = "wget --span-hosts follows links to hosts that ProtectMe cannot list.";
 const STATIC_NETWORK_OPTION_UNSUPPORTED_REASON = "Network option value could not be statically parsed safely.";
+const ABBREVIATED_OPTION_UNSUPPORTED_REASON =
+  "the option is an abbreviation of one that changes the request destination, so ProtectMe cannot tell which option runs. Write the option name in full.";
+const STARTUP_CONFIG_UNSUPPORTED_REASON =
+  "the variable moves the startup config file the CLI reads, which can add URLs or a proxy that ProtectMe cannot inspect.";
 const BARE_NUMBER_TARGET_UNSUPPORTED_REASON =
   "a bare number may be the value of an option ProtectMe does not recognize, so the real request host cannot be determined.";
 const UNINSPECTED_CLI_UNSUPPORTED_REASON =
@@ -236,11 +287,11 @@ const INERT_COMMAND_RULES: ReadonlyMap<string, InertCommandRules> = new Map<stri
   ...["[", "[[", "basename", "cat", "cd", "cp", "dirname", "echo", "egrep", "fgrep", "file", "grep", "head", "ls"].map(
     (name): [string, InertCommandRules] => [name, ANY_ARGUMENTS],
   ),
-  ...["mkdir", "mv", "nl", "printf", "rm", "stat", "tail", "tee", "test", "touch", "tr", "type", "uniq", "wc", "whereis", "which"].map(
+  ...["mkdir", "mv", "nl", "printf", "rm", "stat", "tail", "test", "touch", "tr", "type", "uniq", "wc", "whereis", "which"].map(
     (name): [string, InertCommandRules] => [name, ANY_ARGUMENTS],
   ),
-  ...["column", "cut", "jq"].map((name): [string, InertCommandRules] => [name, ANY_ARGUMENTS]),
-  ...["apk", "apt", "apt-get", "brew", "dnf", "pip", "pip3", "yum"].map(
+  ...["column", "cut", "findstr", "jq", "where"].map((name): [string, InertCommandRules] => [name, ANY_ARGUMENTS]),
+  ...["apk", "apt", "apt-get", "brew", "choco", "dnf", "pip", "pip3", "scoop", "winget", "yum"].map(
     (name): [string, InertCommandRules] => [name, { subcommands: PACKAGE_MANAGER_SUBCOMMANDS, contactsNetwork: true }],
   ),
   ...["npm", "pnpm", "yarn"].map((name): [string, InertCommandRules] => [name, { subcommands: NODE_PACKAGE_MANAGER_SUBCOMMANDS, contactsNetwork: true }]),
@@ -252,10 +303,21 @@ const INERT_COMMAND_RULES: ReadonlyMap<string, InertCommandRules> = new Map<stri
   ["sort", { blockedOptionPrefixes: ["--compress-program"] }],
 ]);
 const SHELL_EXPANSION_TARGET_UNSUPPORTED_REASON =
-  "the request host comes from a shell variable or command substitution, so ProtectMe cannot determine it. Write the host literally.";
+  "the request host comes from a shell variable or command substitution, or holds a brace list, a glob, or a backslash, so ProtectMe cannot determine it. Write the host literally.";
+// Variables that route a request through another host when set in front of a supported CLI.
+const PROXY_ENVIRONMENT_VARIABLES = new Set(["http_proxy", "https_proxy", "all_proxy", "ftp_proxy"]);
+// Variables that move the startup config file a supported CLI reads before the request.
+const STARTUP_CONFIG_ENVIRONMENT_VARIABLES: Readonly<Record<SupportedBashNetworkCli, ReadonlySet<string>>> = {
+  curl: new Set(["CURL_HOME", "XDG_CONFIG_HOME", "HOME"]),
+  wget: new Set(["WGETRC", "SYSTEM_WGETRC", "HOME"]),
+  http: new Set(["HTTPIE_CONFIG_DIR", "XDG_CONFIG_HOME", "HOME"]),
+  https: new Set(["HTTPIE_CONFIG_DIR", "XDG_CONFIG_HOME", "HOME"]),
+};
 // Reserved words that are followed by a command, so the command after them is in command position.
 const SHELL_COMMAND_PREFIX_WORDS = new Set(["{", "if", "then", "elif", "else", "do", "while", "until", "!"]);
 // A CLI name as its own word. "https://…", "http.sslVerify", "http-server", "libcurl", and ".curlrc" are not matches.
+const HEREDOC_DELIMITER_END_PATTERN = /[\s;&|()<>]/u;
+const MAX_HEREDOC_DELIMITER_LENGTH = 256;
 const UNINSPECTED_CLI_WORD_PATTERN = /(?<![\w.-])(curl|wget|https?)(?![\w.:/-])/iu;
 const CURL_LONG_URL_VALUE_FLAGS =new Set(["--doh-url", "--ipfs-gateway", "--url"]);
 const CURL_LONG_NETWORK_VALUE_FLAGS = new Set([
@@ -341,6 +403,7 @@ const CURL_LONG_VALUE_FLAGS = new Set([
   "--output",
   "--output-dir",
   "--parallel-max",
+  "--parallel-max-host",
   "--pass",
   "--pinnedpubkey",
   "--proto",
@@ -403,15 +466,17 @@ const CURL_LONG_VALUE_FLAGS = new Set([
   "--vlan-priority",
   "--write-out",
 ]);
-const WGET_LONG_NETWORK_VALUE_FLAGS = new Set(["--execute"]);
+const WGET_LONG_NETWORK_VALUE_FLAGS = new Set(["--dns-servers", "--execute"]);
 const WGET_LONG_UNSUPPORTED_VALUE_FLAGS = new Map([
   ["--config", WGET_CONFIG_UNSUPPORTED_REASON],
   ["--input-file", WGET_INPUT_FILE_UNSUPPORTED_REASON],
+  ["--input-metalink", WGET_INPUT_METALINK_UNSUPPORTED_REASON],
 ]);
 const WGET_LONG_VALUE_FLAGS = new Set([
   "--accept",
   "--accept-regex",
   "--append-output",
+  "--backups",
   "--base",
   "--bind-address",
   "--body-data",
@@ -432,17 +497,21 @@ const WGET_LONG_VALUE_FLAGS = new Set([
   "--egd-file",
   "--exclude-directories",
   "--exclude-domains",
+  "--follow-tags",
   "--ftp-password",
   "--ftp-user",
   "--header",
   "--hsts-file",
   "--http-password",
   "--http-user",
+  "--ignore-tags",
   "--include-directories",
   "--level",
   "--limit-rate",
   "--load-cookies",
   "--local-encoding",
+  "--max-redirect",
+  "--metalink-index",
   "--method",
   "--output-document",
   "--output-file",
@@ -451,6 +520,7 @@ const WGET_LONG_VALUE_FLAGS = new Set([
   "--post-data",
   "--post-file",
   "--prefer-family",
+  "--preferred-location",
   "--private-key",
   "--private-key-type",
   "--progress",
@@ -460,6 +530,7 @@ const WGET_LONG_VALUE_FLAGS = new Set([
   "--random-file",
   "--read-timeout",
   "--referer",
+  "--regex-type",
   "--reject",
   "--reject-regex",
   "--rejected-log",
@@ -469,6 +540,7 @@ const WGET_LONG_VALUE_FLAGS = new Set([
   "--retry-on-http-error",
   "--save-cookies",
   "--secure-protocol",
+  "--start-pos",
   "--timeout",
   "--tries",
   "--use-askpass",
@@ -511,7 +583,7 @@ const HTTPIE_LONG_VALUE_FLAGS = new Set([
 ]);
 const CURL_SHORT_NETWORK_VALUE_FLAGS = new Set(["x"]);
 const CURL_SHORT_UNSUPPORTED_VALUE_FLAGS = new Map([["K", CURL_CONFIG_UNSUPPORTED_REASON]]);
-const CURL_SHORT_VALUE_FLAGS = new Set(["A", "b", "c", "C", "d", "D", "e", "E", "F", "H", "m", "o", "P", "Q", "r", "t", "T", "u", "U", "w", "X", "y", "Y", "z"]);
+const CURL_SHORT_VALUE_FLAGS = new Set(["A", "b", "c", "C", "d", "D", "e", "E", "F", "h", "H", "m", "o", "P", "Q", "r", "t", "T", "u", "U", "w", "X", "y", "Y", "z"]);
 const WGET_SHORT_NETWORK_VALUE_FLAGS = new Set(["e"]);
 const WGET_SHORT_UNSUPPORTED_VALUE_FLAGS = new Map([["i", WGET_INPUT_FILE_UNSUPPORTED_REASON]]);
 const WGET_SHORT_VALUE_FLAGS = new Set(["a", "A", "B", "D", "I", "l", "o", "O", "P", "Q", "R", "t", "T", "U", "w", "X"]);
@@ -573,32 +645,63 @@ export function extractBashNetworkRequestCandidates(command: string): BashNetwor
 }
 
 // outputStaysVisible is false when the output of this command string can reach another program.
-function collectBashNetworkRequestCandidates(command: string, outputStaysVisible: boolean): BashNetworkRequestCandidate[] {
-  const segments = splitBashCommandSegments(command);
-  const segmentTokens = segments.map(tokenizeBashSegment);
-  const invocations = segmentTokens.map(findSupportedCliInvocation);
-  const connected = hasUnquotedPipeOrSubstitution(command);
+export function collectBashNetworkRequestCandidates(command: string, outputStaysVisible: boolean): BashNetworkRequestCandidate[] {
+  const { segments, hasPipeOrSubstitution: connected } = scanBashCommand(command);
+  const segmentWords = segments.map(parseBashSegmentWords);
+  const invocations = segmentWords.map(({ words }) => findSupportedCliInvocation(words));
   const everySegmentInert = invocations.every(
-    (invocation, index) => invocation !== null && "commandIndex" in invocation && isInertCommand(segmentTokens[index] ?? [], invocation.commandIndex),
+    (invocation, index) => invocation !== null && "commandIndex" in invocation && isInertCommand(segmentWords[index]?.words ?? [], invocation.commandIndex),
   );
 
-  return segments.flatMap((segment, segmentIndex) => {
-    const tokens = segmentTokens[segmentIndex] ?? [];
+  return segments.flatMap((writtenSegment, segmentIndex) => {
+    const { words, redirections, commentStart } = segmentWords[segmentIndex] ?? { words: [], redirections: [], commentStart: writtenSegment.length };
+    // A comment is not part of the command: a CLI name in it runs nothing.
+    const segment = writtenSegment.slice(0, commentStart);
     const invocation = invocations[segmentIndex] ?? null;
-    const writesFile = tokens.some((token) => token.includes(">"));
-    if (!invocation || "commandIndex" in invocation) {
-      // Text is harmless only while nothing can read it back: no file redirect, and no pipe or substitution
-      // unless every command on the line is inert.
-      const textIsHarmless = outputStaysVisible && !writesFile && (!connected || everySegmentInert);
-      return collectOtherCommandCandidates(segment, segmentIndex, tokens, invocation?.commandIndex ?? null, textIsHarmless);
-    }
+    const redirectionTargets = redirections.map((redirection) => redirection.target);
+    const writesFile = redirections.some((redirection) => redirection.operator.includes(">"));
+    // Text is harmless only while nothing can read it back: no file redirect, and no pipe or substitution
+    // unless every command on the line is inert.
+    const textIsHarmless = outputStaysVisible && !writesFile && (!connected || everySegmentInert);
+    const candidates = collectSegmentCandidates(segment, segmentIndex, words, invocation, {
+      textIsHarmless,
+      shellOutputStaysVisible: outputStaysVisible && !writesFile && !connected,
+      redirectionTargets,
+    });
+    // Text an inert command only prints or searches is no redirection, even when it spells a socket device.
+    const isPlainText = textIsHarmless && invocation !== null && "commandIndex" in invocation && isOfflineInertCommand(words, invocation.commandIndex);
 
-    if ("shellCommand" in invocation) {
-      return collectShellCommandCandidates(segment, segmentIndex, tokens, invocation, outputStaysVisible && !writesFile && !connected);
-    }
-
-    return collectSupportedCliCandidates(segment, segmentIndex, tokens, invocation);
+    return [...candidates, ...collectSocketDeviceCandidates(segment, segmentIndex, words, redirectionTargets, candidates, isPlainText)];
   });
+}
+
+function collectSegmentCandidates(
+  segment: string,
+  segmentIndex: number,
+  tokens: string[],
+  invocation: CliInvocation | ShellCommandInvocation | OtherCommandInvocation | null,
+  line: { textIsHarmless: boolean; shellOutputStaysVisible: boolean; redirectionTargets: string[] },
+): BashNetworkRequestCandidate[] {
+  if (!invocation || "commandIndex" in invocation) {
+    return collectOtherCommandCandidates(segment, segmentIndex, tokens, invocation?.commandIndex ?? null, line.textIsHarmless, line.redirectionTargets);
+  }
+  if ("shellCommand" in invocation) return collectShellCommandCandidates(segment, segmentIndex, tokens, invocation, line.shellOutputStaysVisible);
+
+  return collectSupportedCliCandidates(segment, segmentIndex, tokens, invocation);
+}
+
+// A "/dev/tcp/host/port" redirection connects from any command, an inert one such as "cat" included.
+function collectSocketDeviceCandidates(
+  segment: string,
+  segmentIndex: number,
+  tokens: string[],
+  redirectionTargets: string[],
+  found: BashNetworkRequestCandidate[],
+  redirectionsOnly: boolean,
+): BashNetworkRequestCandidate[] {
+  return collectSocketDeviceDestinations(tokens, redirectionTargets, redirectionsOnly)
+    .filter(({ host }) => host === null || !found.some((candidate) => candidate.host === host))
+    .map(({ rawTarget, host }) => buildGenericDestinationCandidate(segment, segmentIndex, rawTarget, host));
 }
 
 function collectOtherCommandCandidates(
@@ -607,12 +710,14 @@ function collectOtherCommandCandidates(
   tokens: string[],
   commandIndex: number | null,
   textIsHarmless: boolean,
+  redirectionTargets: string[],
 ): BashNetworkRequestCandidate[] {
   const uninspected = buildUninspectedCandidate(segment, segmentIndex, tokens, commandIndex, textIsHarmless);
   const candidates = uninspected ? [uninspected] : [];
   if (textIsHarmless && commandIndex !== null && isOfflineInertCommand(tokens, commandIndex)) return candidates;
 
-  for (const { rawTarget, host } of collectGenericDestinations(tokens, commandIndex)) {
+  // The text of a here-string can be a script, so a URL in it counts.
+  for (const { rawTarget, host } of collectGenericDestinations(tokens, commandIndex, redirectionTargets)) {
     candidates.push(buildGenericDestinationCandidate(segment, segmentIndex, rawTarget, host));
   }
   return candidates;
@@ -641,7 +746,11 @@ function collectSupportedCliCandidates(
   invocation: CliInvocation,
 ): BashNetworkRequestCandidate[] {
   const candidates: BashNetworkRequestCandidate[] = [];
-  for (const target of extractTargetTokens(invocation.cli, tokens, invocation.tokenIndex + 1)) {
+  const targets = [
+    ...extractEnvironmentTargets(invocation.cli, tokens, invocation.tokenIndex),
+    ...extractTargetTokens(invocation.cli, tokens, invocation.tokenIndex + 1),
+  ];
+  for (const target of targets) {
     if (target.unsupportedReason) {
       candidates.push(buildUnsupportedCandidate(invocation.cli, segment, segmentIndex, target));
       continue;
@@ -662,34 +771,132 @@ function collectSupportedCliCandidates(
   return candidates;
 }
 
-export function extractToolCallNetworkRequestCandidates(toolName: string, input: unknown): BashNetworkRequestCandidate[] {
-  if (toolName !== "bash") return [];
-
-  const command = extractCommandString(input);
-  if (!command) return [];
-
-  return extractBashNetworkRequestCandidates(command);
+export function splitBashCommandSegments(command: string): string[] {
+  return scanBashCommand(command).segments;
 }
 
-export function splitBashCommandSegments(command: string): string[] {
+// True when a pipe or a parenthesis stands outside a quote and outside a comment.
+export function hasUnquotedPipeOrSubstitution(command: string): boolean {
+  return scanBashCommand(command).hasPipeOrSubstitution;
+}
+
+// Cuts a command into its simple commands. The body of a heredoc is read line by line, each line on its own:
+// bash reads no quote and no comment across the lines of a body, so an apostrophe in it must not hide the
+// commands after the heredoc, and the lines can be a script.
+function scanBashCommand(command: string): BashCommandScan {
   const segments: string[] = [];
   let state = createInitialBashSegmentScanState();
+  let hasPipeOrSubstitution = false;
+  // The heredocs opened on the current line. Their bodies start at the next line break.
+  let openedHeredocs: HeredocStart[] = [];
 
-  for (let index = 0; index < command.length; index += state.skipNextCharacter ? 2 : 1) {
-    state = readNextBashSegmentState(command[index] ?? "", command[index + 1] ?? "", segments, state);
+  let index = 0;
+  while (index < command.length) {
+    const character = command[index] ?? "";
+    const unquoted = state.quote === null && !state.escaped;
+
+    if (unquoted && !state.inComment) {
+      recordHeredocStart(command, index, openedHeredocs);
+      hasPipeOrSubstitution ||= /[|()]/u.test(character);
+    }
+
+    if (character === "\n" && unquoted && openedHeredocs.length > 0) {
+      state = splitCurrentBashSegment(segments, state, false);
+      const body = readHeredocBodies(command, index + 1, openedHeredocs);
+      const bodyHasPipeOrSubstitution = appendScannedHeredocLines(body.lines, segments);
+      hasPipeOrSubstitution ||= bodyHasPipeOrSubstitution;
+      openedHeredocs = [];
+      index = body.endIndex;
+      continue;
+    }
+
+    state = readNextBashSegmentState(character, command[index + 1] ?? "", segments, state);
+    index += state.skipNextCharacter ? 2 : 1;
   }
 
   appendSegment(segments, state.currentSegment);
 
-  return segments;
+  return { segments, hasPipeOrSubstitution };
+}
+
+function appendScannedHeredocLines(lines: string[], segments: string[]): boolean {
+  let hasPipeOrSubstitution = false;
+  for (const line of lines) {
+    const scan = scanBashCommand(line);
+    segments.push(...scan.segments);
+    hasPipeOrSubstitution ||= scan.hasPipeOrSubstitution;
+  }
+
+  return hasPipeOrSubstitution;
+}
+
+function recordHeredocStart(command: string, index: number, openedHeredocs: HeredocStart[]): void {
+  // "<<<" is a here-string, which has no body.
+  if (command[index] !== "<" || command[index + 1] !== "<" || command[index + 2] === "<" || command[index - 1] === "<") return;
+
+  const heredoc = readHeredocStart(command, index + 2);
+  if (heredoc) openedHeredocs.push(heredoc);
+}
+
+// The word after "<<" or "<<-", without its quotes. Null when no word follows.
+function readHeredocStart(command: string, start: number): HeredocStart | null {
+  const stripsTabs = command[start] === "-";
+  let index = stripsTabs ? start + 1 : start;
+  while (command[index] === " " || command[index] === "\t") index += 1;
+
+  const delimiter = readHeredocDelimiter(command, index);
+
+  return delimiter.length > 0 && delimiter.length <= MAX_HEREDOC_DELIMITER_LENGTH ? { delimiter, stripsTabs } : null;
+}
+
+function readHeredocDelimiter(command: string, start: number): string {
+  let delimiter = "";
+  let quote: BashQuote | null = null;
+  for (let index = start; index < command.length && delimiter.length <= MAX_HEREDOC_DELIMITER_LENGTH; index += 1) {
+    const character = command[index] ?? "";
+    if (quote !== null) {
+      if (character === quote) quote = null;
+      else delimiter += character;
+    } else if (isBashQuoteCharacter(character)) quote = character;
+    else if (character === "\\") {
+      index += 1;
+      delimiter += command[index] ?? "";
+    } else if (HEREDOC_DELIMITER_END_PATTERN.test(character)) break;
+    else delimiter += character;
+  }
+
+  return delimiter;
+}
+
+// The lines of the heredoc bodies that start at startIndex, and the index after the line that ends the last one.
+function readHeredocBodies(command: string, startIndex: number, heredocs: HeredocStart[]): { lines: string[]; endIndex: number } {
+  const lines: string[] = [];
+  let index = startIndex;
+
+  for (const heredoc of heredocs) {
+    while (index < command.length) {
+      const lineBreak = command.indexOf("\n", index);
+      const lineEnd = lineBreak === -1 ? command.length : lineBreak;
+      const line = command.slice(index, lineEnd);
+      index = lineEnd + 1;
+      if ((heredoc.stripsTabs ? line.replace(/^\t+/u, "") : line) === heredoc.delimiter) break;
+
+      lines.push(line);
+    }
+  }
+
+  return { lines, endIndex: Math.min(index, command.length) };
 }
 
 function createInitialBashSegmentScanState(): BashSegmentScanState {
   return {
     currentSegment: "",
+    lastCharacter: "",
     quote: null,
     escaped: false,
     skipNextCharacter: false,
+    inWord: false,
+    inComment: false,
   };
 }
 
@@ -699,15 +906,23 @@ function readNextBashSegmentState(
   segments: string[],
   state: BashSegmentScanState,
 ): BashSegmentScanState {
-  if (state.escaped) return appendBashSegmentCharacter(state, character, { escaped: false });
-  if (character === "\\" && state.quote !== "'") return appendBashSegmentCharacter(state, character, { escaped: true });
+  // bash reads no quote and no line continuation in a comment, so the command on the next line runs.
+  if (state.inComment) return character === "\n" ? splitCurrentBashSegment(segments, state, false) : appendBashSegmentCharacter(state, character);
+  if (state.escaped) return appendBashSegmentCharacter(state, character, { escaped: false, inWord: true });
+  if (character === "\\" && state.quote !== "'") return appendBashSegmentCharacter(state, character, { escaped: true, inWord: true });
   if (state.quote) return appendBashSegmentCharacter(state, character, { quote: character === state.quote ? null : state.quote });
-  if (isBashQuoteCharacter(character)) return appendBashSegmentCharacter(state, character, { quote: character });
-  if (isSegmentSeparator(character, nextCharacter, state.currentSegment.at(-1) ?? "")) {
+  if (isBashQuoteCharacter(character)) return appendBashSegmentCharacter(state, character, { quote: character, inWord: true });
+  if (character === "#" && !state.inWord) return appendBashSegmentCharacter(state, character, { inComment: true });
+  if (isSegmentSeparator(character, nextCharacter, state.lastCharacter)) {
     return splitCurrentBashSegment(segments, state, isTwoCharacterSeparator(character, nextCharacter));
   }
 
-  return appendBashSegmentCharacter(state, character);
+  return appendBashSegmentCharacter(state, character, { inWord: !endsBashWord(character) });
+}
+
+// A blank and a redirection sign end the word in front of them.
+function endsBashWord(character: string): boolean {
+  return character === " " || character === "\t" || character === "\r" || character === "\n" || character === "<" || character === ">";
 }
 
 function appendBashSegmentCharacter(
@@ -717,9 +932,12 @@ function appendBashSegmentCharacter(
 ): BashSegmentScanState {
   return {
     currentSegment: `${state.currentSegment}${character}`,
+    lastCharacter: character,
     quote: state.quote,
     escaped: state.escaped,
     skipNextCharacter: false,
+    inWord: state.inWord,
+    inComment: state.inComment,
     ...updates,
   };
 }
@@ -733,9 +951,12 @@ function splitCurrentBashSegment(
 
   return {
     currentSegment: "",
+    lastCharacter: "",
     quote: state.quote,
     escaped: false,
     skipNextCharacter,
+    inWord: false,
+    inComment: false,
   };
 }
 
@@ -753,6 +974,96 @@ export function tokenizeBashSegment(segment: string): string[] {
   appendToken(tokens, state.currentToken);
 
   return tokens;
+}
+
+// Splits a segment the way bash does: an unquoted "<" or ">" ends a word and starts a redirection, with or without
+// a blank before it, and an unquoted "#" at the start of a word starts a comment. A quoted or escaped ">" is an
+// ordinary argument, so "curl '>' URL" still has URL as an argument.
+export function parseBashSegmentWords(segment: string): BashSegmentWords {
+  const words: string[] = [];
+  const redirections: BashRedirection[] = [];
+  let word = "";
+  let wordStarted = false;
+  // True while every character of the word came from unquoted, unescaped text.
+  let wordIsLiteral = true;
+  let pendingOperator: string | null = null;
+  let quote: BashQuote | null = null;
+  let commentStart = segment.length;
+  const endWord = (): void => {
+    if (!wordStarted) return;
+    if (pendingOperator === null) words.push(word);
+    else redirections.push({ operator: pendingOperator, target: word });
+
+    pendingOperator = null;
+    word = "";
+    wordStarted = false;
+    wordIsLiteral = true;
+  };
+  const readRedirection = (start: number): number => {
+    const descriptor = wordStarted && wordIsLiteral && FILE_DESCRIPTOR_PATTERN.test(word) ? word : "";
+    if (descriptor.length > 0) {
+      word = "";
+      wordStarted = false;
+    }
+    endWord();
+    if (pendingOperator !== null) redirections.push({ operator: pendingOperator, target: "" });
+
+    const end = findRedirectionEnd(segment, start);
+    pendingOperator = `${descriptor}${segment.slice(start, end)}`;
+
+    return end;
+  };
+  const readQuotedCharacter = (character: string, index: number): number => {
+    wordStarted = true;
+    wordIsLiteral = false;
+    if (character === "\\" && quote !== "'") {
+      word += segment[index + 1] ?? "\\";
+      return index + 2;
+    }
+    if (character === quote) quote = null;
+    else if (quote === null && isBashQuoteCharacter(character)) quote = character;
+    else word += character;
+
+    return index + 1;
+  };
+
+  let index = 0;
+  while (index < segment.length) {
+    const character = segment[index] ?? "";
+    if (quote !== null || character === "\\" || isBashQuoteCharacter(character)) {
+      index = readQuotedCharacter(character, index);
+      continue;
+    }
+    if (character === "#" && !wordStarted) {
+      commentStart = index;
+      break;
+    }
+    if (character === "<" || character === ">") {
+      index = readRedirection(index);
+      continue;
+    }
+    if (/\s/u.test(character)) endWord();
+    else {
+      word += character;
+      wordStarted = true;
+    }
+    index += 1;
+  }
+
+  endWord();
+  if (pendingOperator !== null) redirections.push({ operator: pendingOperator, target: "" });
+
+  return { words, redirections, commentStart };
+}
+
+function findRedirectionEnd(segment: string, start: number): number {
+  let end = start;
+  while (segment[end] === "<" || segment[end] === ">") end += 1;
+
+  const suffix = segment[end];
+  const stripsTabs = suffix === "-" && segment.slice(start, end) === "<<";
+
+  return suffix === "&" || suffix === "|" || stripsTabs ? end + 1 : end;
 }
 
 function createInitialBashTokenScanState(): BashTokenScanState {
@@ -885,29 +1196,6 @@ function buildGenericDestinationCandidate(
   return { ...candidate, host: UNSUPPORTED_NETWORK_OPTION_HOST, unsupportedReason: SHELL_EXPANSION_TARGET_UNSUPPORTED_REASON };
 }
 
-function hasUnquotedPipeOrSubstitution(command: string): boolean {
-  let quote: BashQuote | null = null;
-
-  for (let index = 0; index < command.length; index += 1) {
-    const character = command[index] ?? "";
-    if (character === "\\" && quote !== "'") {
-      index += 1;
-      continue;
-    }
-    if (quote) {
-      if (character === quote) quote = null;
-      continue;
-    }
-    if (isBashQuoteCharacter(character)) {
-      quote = character;
-      continue;
-    }
-    if (character === "|" || character === "(" || character === ")") return true;
-  }
-
-  return false;
-}
-
 function buildUninspectedCliCandidate(
   segment: string,
   segmentIndex: number,
@@ -932,17 +1220,6 @@ function truncateUninspectedSegment(segment: string): string {
   const singleLine = segment.replace(/\s+/gu, " ");
 
   return singleLine.length > UNINSPECTED_SEGMENT_MAX_LENGTH ? `${singleLine.slice(0, UNINSPECTED_SEGMENT_MAX_LENGTH)}…` : singleLine;
-}
-
-function extractCommandString(input: unknown): string | null {
-  if (typeof input === "string") return input;
-  if (!isRecord(input)) return null;
-
-  return typeof input.command === "string" ? input.command : null;
-}
-
-function isRecord(input: unknown): input is Record<string, unknown> {
-  return typeof input === "object" && input !== null;
 }
 
 function isSegmentSeparator(character: string, nextCharacter: string, previousCharacter: string): boolean {
@@ -1331,8 +1608,35 @@ function isNiceAdjustmentToken(token: string): boolean {
   return /^-\d+$/u.test(token) || /^\+\d+$/u.test(token);
 }
 
+// "https_proxy=host:3128 curl ..." and "env ALL_PROXY=... curl ..." send the request through that host, and
+// "CURL_HOME=dir curl ..." makes curl read a config file from there.
+function extractEnvironmentTargets(cli: SupportedBashNetworkCli, tokens: string[], cliIndex: number): TargetToken[] {
+  const targets: TargetToken[] = [];
+
+  for (let tokenIndex = 0; tokenIndex < cliIndex; tokenIndex += 1) {
+    const token = tokens[tokenIndex] ?? "";
+    const assignment = /^([A-Za-z_]\w*)=(.*)$/su.exec(token);
+    if (!assignment) continue;
+
+    const name = assignment[1] ?? "";
+    const value = assignment[2] ?? "";
+    if (STARTUP_CONFIG_ENVIRONMENT_VARIABLES[cli].has(name)) {
+      appendUnsupportedTarget(targets, token, tokenIndex, STARTUP_CONFIG_UNSUPPORTED_REASON);
+      continue;
+    }
+    if (!PROXY_ENVIRONMENT_VARIABLES.has(name.toLowerCase()) || value.length === 0) continue;
+
+    const initialTargetCount = targets.length;
+    appendUrlLikeTarget(targets, value, tokenIndex, true);
+    if (targets.length === initialTargetCount) appendUnsupportedTarget(targets, token, tokenIndex, STATIC_NETWORK_OPTION_UNSUPPORTED_REASON);
+  }
+
+  return targets;
+}
+
 function extractTargetTokens(cli: SupportedBashNetworkCli, tokens: string[], startIndex: number): TargetToken[] {
   const targets: TargetToken[] = [];
+  const positionals: TargetToken[] = [];
   let optionParsing = true;
   let tokenIndex = startIndex;
 
@@ -1355,20 +1659,27 @@ function extractTargetTokens(cli: SupportedBashNetworkCli, tokens: string[], sta
       continue;
     }
 
-    if (isHttpieMethodToken(cli, token)) {
-      tokenIndex += 1;
-      continue;
-    }
-
-    appendRequestTarget(targets, token, tokenIndex);
+    positionals.push({ token, tokenIndex });
     tokenIndex += 1;
   }
+
+  appendPositionalTargets(cli, positionals, targets);
 
   return targets;
 }
 
-function isHttpieMethodToken(cli: SupportedBashNetworkCli, token: string): boolean {
-  return (cli === "http" || cli === "https") && HTTP_METHODS.has(token.toUpperCase());
+// Every curl and wget positional is a URL, so a host without a dot counts. HTTPie reads "[METHOD] URL [ITEM...]":
+// a first word of letters only is the method when another word follows it, and only the URL may lack a dot.
+function appendPositionalTargets(cli: SupportedBashNetworkCli, positionals: TargetToken[], targets: TargetToken[]): void {
+  if (cli === "curl" || cli === "wget") {
+    for (const { token, tokenIndex } of positionals) appendRequestTarget(targets, token, tokenIndex, { singleLabel: true, strictGlobs: cli === "curl" });
+    return;
+  }
+
+  const urlIndex = positionals.length > 1 && HTTPIE_METHOD_PATTERN.test(positionals[0]?.token ?? "") ? 1 : 0;
+  positionals.slice(urlIndex).forEach(({ token, tokenIndex }, index) => {
+    appendRequestTarget(targets, token, tokenIndex, { singleLabel: index === 0, strictGlobs: false });
+  });
 }
 
 function calculateTokenStep(currentTokenIndex: number, handledTokenIndex: number): number {
@@ -1382,15 +1693,41 @@ function handleLongOption(
   targets: TargetToken[],
 ): number {
   const token = tokens[tokenIndex] ?? "";
-  const details = parseLongOptionDetails(token);
+  const details = normalizeLongOptionDetails(cli, parseLongOptionDetails(token));
   const handling = readLongOptionValueHandling(cli, details.optionName);
 
-  if (handling === "url") return handleOptionUrlValue(tokens, tokenIndex, targets, details.inlineValue);
+  if (cli === "wget" && details.optionName === "--span-hosts") {
+    appendUnsupportedTarget(targets, token, tokenIndex, WGET_SPAN_HOSTS_UNSUPPORTED_REASON);
+    return tokenIndex;
+  }
+  if (handling === "url") return handleOptionUrlValue(cli, tokens, tokenIndex, targets, details.inlineValue);
   if (handling === "network") return handleOptionNetworkValue(cli, details.optionName, tokens, tokenIndex, targets, details.inlineValue);
   if (handling === "unsupported") return handleUnsupportedOptionValue(cli, details.optionName, tokens, tokenIndex, targets, details.inlineValue);
   if (handling === "plain") return details.inlineValue === null ? tokenIndex + 1 : tokenIndex;
+  if (isAbbreviatedDestinationOption(cli, details.optionName)) appendUnsupportedTarget(targets, token, tokenIndex, ABBREVIATED_OPTION_UNSUPPORTED_REASON);
 
   return tokenIndex;
+}
+
+// curl's "--expand-<option>" runs the named option after filling in variables.
+function normalizeLongOptionDetails(cli: SupportedBashNetworkCli, details: LongOptionDetails): LongOptionDetails {
+  if (cli !== "curl" || !details.optionName.startsWith("--expand-")) return details;
+
+  return { ...details, optionName: `--${details.optionName.slice("--expand-".length)}` };
+}
+
+// wget and HTTPie accept any unique prefix of a long option, and older curl releases do too: "--exec" runs "--execute".
+function isAbbreviatedDestinationOption(cli: SupportedBashNetworkCli, optionName: string): boolean {
+  if (optionName.length < 3) return false;
+
+  return readDestinationOptionNames(cli).some((name) => name !== optionName && name.startsWith(optionName));
+}
+
+function readDestinationOptionNames(cli: SupportedBashNetworkCli): string[] {
+  if (cli === "curl") return [...CURL_LONG_URL_VALUE_FLAGS, ...CURL_LONG_NETWORK_VALUE_FLAGS, ...CURL_LONG_UNSUPPORTED_VALUE_FLAGS.keys()];
+  if (cli === "wget") return [...WGET_LONG_NETWORK_VALUE_FLAGS, ...WGET_LONG_UNSUPPORTED_VALUE_FLAGS.keys(), "--span-hosts"];
+
+  return [...HTTPIE_LONG_NETWORK_VALUE_FLAGS];
 }
 
 function parseLongOptionDetails(token: string): LongOptionDetails {
@@ -1430,12 +1767,20 @@ function handleShortOption(
   for (let index = 0; index < optionLetters.length; index += 1) {
     const optionName = optionLetters[index] ?? "";
     const inlineValue = optionLetters.slice(index + 1);
-    const handling = readShortOptionValueHandling(cli, optionName);
 
-    if (handling === "url") return handleOptionUrlValue(tokens, tokenIndex, targets, inlineValue || null);
-    if (handling === "network") return handleOptionNetworkValue(cli, optionName, tokens, tokenIndex, targets, inlineValue || null);
-    if (handling === "unsupported") return handleUnsupportedOptionValue(cli, optionName, tokens, tokenIndex, targets, inlineValue || null);
-    if (handling === "plain") return inlineValue.length > 0 ? tokenIndex : tokenIndex + 1;
+    // wget's "-nH", "-nc", "-nd", "-np", and "-nv" are two-letter options: the "H" of "-nH" is not "-H".
+    if (cli === "wget" && optionName === "n" && inlineValue.length > 0) {
+      index += 1;
+      continue;
+    }
+    if (cli === "wget" && optionName === "H") appendUnsupportedTarget(targets, token, tokenIndex, WGET_SPAN_HOSTS_UNSUPPORTED_REASON);
+    switch (readShortOptionValueHandling(cli, optionName)) {
+      case "url": return handleOptionUrlValue(cli, tokens, tokenIndex, targets, inlineValue || null);
+      case "network": return handleOptionNetworkValue(cli, optionName, tokens, tokenIndex, targets, inlineValue || null);
+      case "unsupported": return handleUnsupportedOptionValue(cli, optionName, tokens, tokenIndex, targets, inlineValue || null);
+      case "plain": return inlineValue.length > 0 ? tokenIndex : tokenIndex + 1;
+      default: break;
+    }
   }
 
   return tokenIndex;
@@ -1449,18 +1794,20 @@ function readShortOptionValueHandling(cli: SupportedBashNetworkCli, optionName: 
 }
 
 function handleOptionUrlValue(
+  cli: SupportedBashNetworkCli,
   tokens: string[],
   tokenIndex: number,
   targets: TargetToken[],
   inlineValue: string | null,
 ): number {
+  const options = { singleLabel: true, strictGlobs: cli === "curl" };
   if (inlineValue !== null) {
-    appendRequestTarget(targets, inlineValue, tokenIndex);
+    appendRequestTarget(targets, inlineValue, tokenIndex, options);
     return tokenIndex;
   }
 
   const nextToken = tokens[tokenIndex + 1];
-  if (nextToken) appendRequestTarget(targets, nextToken, tokenIndex + 1);
+  if (nextToken) appendRequestTarget(targets, nextToken, tokenIndex + 1, options);
 
   return tokenIndex + 1;
 }
@@ -1478,7 +1825,7 @@ function handleOptionNetworkValue(
   if (!value) return inlineValue === null ? tokenIndex + 1 : tokenIndex;
 
   const appended = appendNetworkOptionValueTargets(cli, optionName, value, valueTokenIndex, targets);
-  if (!appended && shouldUnsupportedNetworkOptionFailClosed(cli, optionName, value)) {
+  if (!appended && shouldUnsupportedNetworkOptionFailClosed(cli, optionName)) {
     appendUnsupportedTarget(targets, buildOptionTargetLabel(optionName, value, inlineValue !== null), tokenIndex, STATIC_NETWORK_OPTION_UNSUPPORTED_REASON);
   }
 
@@ -1546,11 +1893,12 @@ function appendCurlNetworkOptionValueTargets(optionName: string, value: string, 
     return;
   }
 
-  appendUrlLikeTarget(targets, value, tokenIndex);
+  appendUrlLikeTarget(targets, value, tokenIndex, true);
 }
 
 function appendWgetNetworkOptionValueTargets(optionName: string, value: string, tokenIndex: number, targets: TargetToken[]): void {
   if (optionName === "--execute" || optionName === "e") appendWgetExecuteTargets(value, tokenIndex, targets);
+  if (optionName === "--dns-servers") appendCommaSeparatedUrlLikeTargets(value, tokenIndex, targets);
 }
 
 function appendHttpieNetworkOptionValueTargets(optionName: string, value: string, tokenIndex: number, targets: TargetToken[]): void {
@@ -1564,7 +1912,7 @@ function appendCurlResolveTargets(value: string, tokenIndex: number, targets: Ta
     return;
   }
 
-  appendUrlLikeTarget(targets, fields[0] ?? "", tokenIndex);
+  appendUrlLikeTarget(targets, fields[0] ?? "", tokenIndex, true);
   appendCommaSeparatedUrlLikeTargets(fields.slice(2).join(":"), tokenIndex, targets);
 }
 
@@ -1575,19 +1923,30 @@ function appendCurlConnectToTargets(value: string, tokenIndex: number, targets: 
     return;
   }
 
-  appendUrlLikeTarget(targets, fields[0] ?? "", tokenIndex);
-  appendUrlLikeTarget(targets, fields[2] ?? "", tokenIndex);
+  appendUrlLikeTarget(targets, fields[0] ?? "", tokenIndex, true);
+  appendUrlLikeTarget(targets, fields[2] ?? "", tokenIndex, true);
 }
 
+// "-e name=value" runs one wgetrc command. Only the three proxy commands name a host: "use_proxy=on" and
+// "robots=off" hold a word. "input" reads URLs from a file and "span_hosts" follows links to other hosts.
 function appendWgetExecuteTargets(value: string, tokenIndex: number, targets: TargetToken[]): void {
-  const initialTargetCount = targets.length;
-  const assignmentValue = readAssignmentValue(value);
+  const separatorIndex = value.indexOf("=");
+  const commandName = (separatorIndex === -1 ? value : value.slice(0, separatorIndex)).trim().toLowerCase().replace(/[_-]/gu, "");
+  const commandValue = separatorIndex === -1 ? "" : value.slice(separatorIndex + 1).trim();
 
-  appendUrlLikeTarget(targets, value, tokenIndex);
-  if (assignmentValue) appendUrlLikeTarget(targets, assignmentValue, tokenIndex);
-  if (targets.length === initialTargetCount && isWgetProxyDirective(value)) {
-    appendUnsupportedTarget(targets, `-e ${value}`, tokenIndex, STATIC_NETWORK_OPTION_UNSUPPORTED_REASON);
+  if (commandName === "input") appendUnsupportedTarget(targets, `-e ${value}`, tokenIndex, WGET_INPUT_FILE_UNSUPPORTED_REASON);
+  if (commandName === "spanhosts" && !/^(?:off|no|0)$/iu.test(commandValue)) {
+    appendUnsupportedTarget(targets, `-e ${value}`, tokenIndex, WGET_SPAN_HOSTS_UNSUPPORTED_REASON);
   }
+  if (!WGET_PROXY_HOST_COMMANDS.has(commandName)) {
+    // Another command can still hold a URL, such as "base=https://...".
+    appendUrlLikeTarget(targets, commandValue, tokenIndex);
+    return;
+  }
+
+  const initialTargetCount = targets.length;
+  appendUrlLikeTarget(targets, commandValue, tokenIndex, true);
+  if (targets.length === initialTargetCount) appendUnsupportedTarget(targets, `-e ${value}`, tokenIndex, STATIC_NETWORK_OPTION_UNSUPPORTED_REASON);
 }
 
 function appendHttpieProxyTargets(value: string, tokenIndex: number, targets: TargetToken[]): void {
@@ -1596,32 +1955,20 @@ function appendHttpieProxyTargets(value: string, tokenIndex: number, targets: Ta
   const separatorIndex = value.indexOf(":");
   if (separatorIndex === -1) return;
 
-  appendUrlLikeTarget(targets, value.slice(separatorIndex + 1), tokenIndex);
+  appendUrlLikeTarget(targets, value.slice(separatorIndex + 1), tokenIndex, true);
 }
 
 function appendCommaSeparatedUrlLikeTargets(value: string, tokenIndex: number, targets: TargetToken[]): void {
-  for (const part of value.split(",")) appendUrlLikeTarget(targets, trimBrackets(part.trim()), tokenIndex);
+  for (const part of value.split(",")) appendUrlLikeTarget(targets, trimBrackets(part.trim()), tokenIndex, true);
 }
 
 function appendUnsupportedTarget(targets: TargetToken[], token: string, tokenIndex: number, unsupportedReason: string): void {
   targets.push({ token, tokenIndex, unsupportedReason });
 }
 
-function shouldUnsupportedNetworkOptionFailClosed(cli: SupportedBashNetworkCli, optionName: string, value: string): boolean {
-  if (cli === "wget" && (optionName === "--execute" || optionName === "e")) return isWgetProxyDirective(value);
-
-  return true;
-}
-
-function isWgetProxyDirective(value: string): boolean {
-  return /(?:^|[_.-])proxy(?:[_.-]|=|$)/iu.test(value);
-}
-
-function readAssignmentValue(value: string): string | null {
-  const separatorIndex = value.indexOf("=");
-  if (separatorIndex === -1) return null;
-
-  return value.slice(separatorIndex + 1);
+// A wgetrc command decides for itself whether it names a host.
+function shouldUnsupportedNetworkOptionFailClosed(cli: SupportedBashNetworkCli, optionName: string): boolean {
+  return !(cli === "wget" && (optionName === "--execute" || optionName === "e"));
 }
 
 function splitUnbracketedColonFields(value: string): string[] {
@@ -1658,38 +2005,52 @@ function isShortOptionToken(token: string): boolean {
   return /^-[^-\s].*/u.test(token);
 }
 
-function appendUrlLikeTarget(targets: TargetToken[], token: string, tokenIndex: number): void {
-  if (!isUrlLikeRequestTargetToken(token)) return;
+interface RequestTargetOptions {
+  // A host without a dot counts, as in "vault:8200/v1/secret".
+  singleLabel: boolean;
+  // Every brace and bracket range in the host is an expansion, as curl reads them.
+  strictGlobs: boolean;
+}
+
+function appendUrlLikeTarget(targets: TargetToken[], token: string, tokenIndex: number, singleLabel = false): void {
+  if (!isUrlLikeRequestTargetToken(token, singleLabel)) return;
 
   targets.push({ token, tokenIndex });
 }
 
-function appendRequestTarget(targets: TargetToken[], token: string, tokenIndex: number): void {
+function appendRequestTarget(targets: TargetToken[], writtenToken: string, tokenIndex: number, options: RequestTargetOptions): void {
+  // curl reads "https:/host" and "https:///host" as "https://host".
+  const token = writtenToken.trim().replace(/^((?!file:)[a-z][a-z0-9+.-]*):\/+/iu, "$1://");
   if (isBareNumberHostToken(token)) {
     appendUnsupportedTarget(targets, token, tokenIndex, BARE_NUMBER_TARGET_UNSUPPORTED_REASON);
     return;
   }
 
-  if (/[`$]/u.test(token)) {
-    appendShellExpansionTarget(targets, token, tokenIndex);
+  if (/[`$]/u.test(token) || hasExpandingHost(token, options.strictGlobs)) {
+    appendShellExpansionTarget(targets, token, tokenIndex, options);
     return;
   }
 
-  appendUrlLikeTarget(targets, token, tokenIndex);
+  const initialTargetCount = targets.length;
+  appendUrlLikeTarget(targets, token, tokenIndex, options.singleLabel);
+  // A URL that cannot be read here is not skipped: the program may still find a host in it.
+  if (targets.length === initialTargetCount && hasUrlScheme(token) && !/^file:/iu.test(token)) {
+    appendUnsupportedTarget(targets, token, tokenIndex, UNREADABLE_URL_UNSUPPORTED_REASON);
+  }
 }
 
-// A target with a shell expansion is only usable when the expansion sits after the host, as in "https://host/$path".
-function appendShellExpansionTarget(targets: TargetToken[], token: string, tokenIndex: number): void {
+// A target with an expansion is only usable when the expansion sits after the host, as in "https://host/$path".
+function appendShellExpansionTarget(targets: TargetToken[], token: string, tokenIndex: number, options: RequestTargetOptions): void {
   const trimmedToken = token.trim();
-  if (trimmedToken.startsWith("-") || trimmedToken.startsWith("@") || hasAssignmentPrefix(trimmedToken)) return;
+  if (trimmedToken.startsWith("-") || trimmedToken.startsWith("@") || (!options.singleLabel && hasAssignmentPrefix(trimmedToken))) return;
 
-  const staticPrefix = extractStaticHostPrefix(trimmedToken);
+  const staticPrefix = extractStaticHostPrefix(trimmedToken, options.strictGlobs);
   if (staticPrefix === null) {
     appendUnsupportedTarget(targets, token, tokenIndex, SHELL_EXPANSION_TARGET_UNSUPPORTED_REASON);
     return;
   }
 
-  appendUrlLikeTarget(targets, staticPrefix, tokenIndex);
+  appendUrlLikeTarget(targets, staticPrefix, tokenIndex, options.singleLabel);
 }
 
 function isBareNumberHostToken(token: string): boolean {
@@ -1699,20 +2060,23 @@ function isBareNumberHostToken(token: string): boolean {
   return normalizeHostInput(trimmedToken).kind === "ip";
 }
 
-function isUrlLikeRequestTargetToken(token: string): boolean {
+function isUrlLikeRequestTargetToken(token: string, singleLabel = false): boolean {
   const trimmedToken = token.trim();
   if (trimmedToken.length === 0) return false;
   if (trimmedToken.startsWith("-") || trimmedToken.startsWith("@")) return false;
   if (/[`$]/u.test(trimmedToken)) return false;
-  if (hasAssignmentPrefix(trimmedToken)) return false;
+  // "name=value" is an HTTPie request item. In a URL position curl reads "x=@host/path" as a login and a host.
+  if (!singleLabel && hasAssignmentPrefix(trimmedToken)) return false;
   if (hasUrlScheme(trimmedToken)) return normalizeHostInput(trimmedToken).host !== null;
   if (isBareNumberHostToken(trimmedToken)) return false;
 
   const normalizedHost = normalizeHostInput(trimmedToken);
   if (!normalizedHost.host || !normalizedHost.kind) return false;
   if (normalizedHost.kind === "ip" || normalizedHost.kind === "localhost") return true;
+  if (normalizedHost.host.includes(".")) return true;
 
-  return normalizedHost.host.includes(".");
+  // A path such as "/tmp/x" parses as host "tmp": a single-label host starts with a letter or digit.
+  return singleLabel && /^[A-Za-z0-9]/u.test(trimmedToken);
 }
 
 function hasAssignmentPrefix(token: string): boolean {

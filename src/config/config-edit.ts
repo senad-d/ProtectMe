@@ -62,6 +62,11 @@ export function setProtectMeConfigMode(config: ProtectMeConfigFile, mode: Protec
   return { ...config, mode };
 }
 
+// Switches the threat feeds of a global config on or off and keeps its other feed settings.
+export function setProtectMeConfigThreatFeedsEnabled(config: ProtectMeConfigFile, enabled: boolean): ProtectMeConfigFile {
+  return { ...config, threatFeeds: { ...config.threatFeeds, enabled } };
+}
+
 export function appendProtectMeConfigAllowListEntry(config: ProtectMeConfigFile, entry: string): ProtectMeConfigFile {
   return appendProtectMeConfigListEntry(config, "allowList", entry);
 }

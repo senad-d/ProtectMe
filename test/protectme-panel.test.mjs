@@ -339,6 +339,71 @@ test("recent blocked host extraction ignores malformed and hostless lines", () =
   assert.deepEqual(hosts, ["second.example.com", "first.example.com"]);
 });
 
+test("ProtectMe panel shows threat feeds off by default and on with what is on disk", () => {
+  const off = createPanelComponent().render(96);
+  assert.equal(off.some((line) => line.includes("Threat feeds") && line.includes("OFF")), true);
+
+  const state = buildPanelState();
+  state.config.effective.threatFeeds = { enabled: true, refreshHours: 24, sources: [{ name: "feed", url: "https://feeds.example/list" }] };
+  state.threatFeeds = {
+    enabled: true,
+    updatedAt: "2026-12-24T10:08:49.226Z",
+    entryCount: 127615,
+    stale: false,
+    sources: [{ name: "feed", host: "feeds.example", entryCount: 127615, fetchedAt: "2026-12-24T10:08:49.226Z" }, { name: "other", host: "x", entryCount: 0, fetchedAt: null, error: "HTTP 410" }],
+  };
+  const on = renderProtectMePanel(120, state, 3, "project", undefined, plainTheme);
+
+  assert.equal(on.some((line) => line.includes("Threat feeds") && line.includes("ON") && line.includes("▶")), true);
+  assert.equal(on.some((line) => line.includes("127615 known bad hosts • updated 2026-12-24 10:08 UTC • 1 source failed")), true);
+  assertLinesFit(on, 120);
+
+  state.threatFeeds = { enabled: true, updatedAt: null, entryCount: 0, stale: true, sources: [] };
+  assert.equal(renderProtectMePanel(120, state, 3, "project", undefined, plainTheme).some((line) => line.includes("No list on disk yet")), true);
+});
+
+test("ProtectMe panel turns threat feeds on in the global config after a confirmation and starts a download", async () => {
+  const editable = createEditablePanel();
+  const refreshed = [];
+  editable.actionDependencies.refreshThreatFeeds = (config) => refreshed.push(config.effective.threatFeeds.enabled);
+  editable.actionDependencies.readThreatFeedStatus = async () => ({ enabled: true, updatedAt: null, entryCount: 0, stale: true, sources: [] });
+
+  for (let index = 0; index < 3; index += 1) editable.component.handleInput("\u001b[B");
+  editable.component.handleInput("\r");
+  const dialog = editable.component.render(120);
+  assert.equal(dialog.some((line) => line.includes("TURN THREAT FEEDS ON")), true);
+  assert.equal(dialog.some((line) => line.includes("Lists: spamhaus-drop, spamhaus-drop-v6, feodo-tracker, urlhaus-online, hagezi-tif-mini")), true);
+  assert.equal(editable.globalWrites.length, 0);
+  assertLinesFit(dialog, 120);
+
+  editable.component.handleInput("\r");
+  await flushPanelActions();
+
+  assert.deepEqual(editable.globalWrites.at(-1).config, { mode: "block", allowList: ["global.example.com"], threatFeeds: { enabled: true } });
+  assert.equal(editable.projectWrites.length, 0);
+  assert.deepEqual(refreshed, [true]);
+  assert.equal(editable.state.config.effective.threatFeeds.enabled, true);
+  assert.deepEqual(editable.state.threatFeeds, { enabled: true, updatedAt: null, entryCount: 0, stale: true, sources: [] });
+
+  const result = await executeProtectMePanelAction("toggleThreatFeeds", "project", editable.state, editable.actionDependencies);
+  assert.deepEqual(result, { status: "success", message: "Threat feeds off." });
+  assert.deepEqual(editable.globalWrites.at(-1).config.threatFeeds, { enabled: false });
+  assert.deepEqual(refreshed, [true]);
+});
+
+test("ProtectMe panel leaves threat feeds unchanged when the confirmation is cancelled", async () => {
+  const editable = createEditablePanel();
+
+  for (let index = 0; index < 3; index += 1) editable.component.handleInput("\u001b[B");
+  editable.component.handleInput("\r");
+  editable.component.handleInput("\u001b[B");
+  editable.component.handleInput("\r");
+  await flushPanelActions();
+
+  assert.equal(editable.globalWrites.length, 0);
+  assert.equal(editable.component.render(96).some((line) => line.includes("Threat feeds unchanged.")), true);
+});
+
 function createPanelComponent() {
   return new ProtectMePanelComponent(buildPanelState(), plainTheme, () => {}, () => {});
 }

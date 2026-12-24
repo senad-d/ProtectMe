@@ -5,6 +5,7 @@ import type {
   ProtectMeConfigPathInput,
   ProtectMeConfigSource,
 } from "../../config/index.ts";
+import type { ThreatFeedStatus } from "../../threat/feed-store.ts";
 
 export interface ProtectMeCommandDependencies {
   getHomeDir(): string;
@@ -19,11 +20,16 @@ export interface ProtectMeCommandDependencies {
     paths: Pick<ProtectMeConfigLoadResult["paths"], "globalConfigPath">,
     mutation: ProtectMeConfigMutation,
   ): Promise<ProtectMeConfigFile>;
+  // What the last threat feed download left on disk. Absent: the panel shows the setting without its numbers.
+  readThreatFeedStatus?(config: ProtectMeConfigLoadResult): Promise<ThreatFeedStatus>;
+  // Starts a threat feed download that runs beside the panel.
+  refreshThreatFeeds?(config: ProtectMeConfigLoadResult): void;
 }
 
 export interface ProtectMePanelState {
   config: ProtectMeConfigLoadResult;
   recentBlockedHosts: string[];
+  threatFeeds?: ThreatFeedStatus;
 }
 
 export interface ProtectMePanelTheme {
@@ -82,6 +88,12 @@ export interface ProtectMePanelDialog {
 
 export type ProtectMePanelWriteTarget = ProtectMeConfigSource;
 export type ProtectMeThemeRole = "accent" | "dim" | "muted" | "success" | "warning";
-export type ProtectMePanelAction = "addEntry" | "chooseWriteTarget" | "removeEntry" | "showRecentBlockedHosts" | "toggleMode";
+export type ProtectMePanelAction =
+  | "addEntry"
+  | "chooseWriteTarget"
+  | "removeEntry"
+  | "showRecentBlockedHosts"
+  | "toggleMode"
+  | "toggleThreatFeeds";
 export type ProtectMePanelActionStatus = "cancelled" | "error" | "success";
-export type SettingValueKind = "action" | "count" | "mode" | "path" | "target" | "text";
+export type SettingValueKind = "action" | "count" | "mode" | "path" | "target" | "text" | "toggle";

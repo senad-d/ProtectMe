@@ -5,29 +5,40 @@ import { promisify } from "node:util";
 
 import { normalizeAllowListEntries } from "../policy/host-matcher.ts";
 import { normalizeHostInput } from "../policy/host-normalization.ts";
+import { parseCidr } from "../policy/ip-ranges.ts";
 import { resolveProtectMeConfigPaths, type ProtectMeConfigPathInput, type ProtectMeConfigPaths } from "./config-paths.ts";
 import {
   DEFAULT_PROTECTME_ALLOW_LIST,
   DEFAULT_PROTECTME_MODE,
+  DEFAULT_THREAT_FEED_REFRESH_HOURS,
+  DEFAULT_THREAT_FEED_SOURCES,
   createDefaultProtectMeConfig,
   type EffectiveProtectMeConfig,
+  type EffectiveThreatFeedsConfig,
   type ParsedProtectMeConfig,
   type ProtectMeConfigFile,
   type ProtectMeConfigLoadResult,
   type ProtectMeConfigSource,
   type ProtectMeMode,
+  type ProtectMeThreatFeedSource,
+  type ProtectMeThreatFeedsConfig,
 } from "./config-types.ts";
 
 const CONFIG_JSON_INDENT = 2;
 const PROJECT_CONFIG_IGNORED_MESSAGE = "Project config was not read because the current project is not trusted.";
+const PROJECT_THREAT_FEEDS_IGNORED_WARNING = "project threatFeeds ignored: threat feed settings are read from the global config only.";
+const KNOWN_CONFIG_FIELDS = new Set(["mode", "allowList", "denyList", "threatFeeds"]);
+const THREAT_FEED_URL_PATTERN = /^(?:https|file):\/\//iu;
+const MIN_THREAT_FEED_REFRESH_HOURS = 1;
 const configMutationQueues = new Map<string, Promise<unknown>>();
 const execFileAsync = promisify(execFile);
 let temporaryConfigWriteCounter = 0;
 
 export type ProtectMeConfigMutation = (config: ProtectMeConfigFile) => ProtectMeConfigFile | Promise<ProtectMeConfigFile>;
 
+// A host, or an address range written as "address/prefix".
 export function normalizeConfigAllowListEntry(rawEntry: string): string | null {
-  return normalizeHostInput(rawEntry).host;
+  return parseCidr(rawEntry)?.text ?? normalizeHostInput(rawEntry).host;
 }
 
 export function normalizeConfigAllowList(entries: string[]): string[] {
@@ -76,11 +87,13 @@ export function mergeProtectMeConfigs(
   const modeSource = resolveEffectiveModeSource(globalConfig, projectConfig);
   const allowListMerge = mergeAllowListEntries(globalConfig, projectConfig);
   const warnings = [...configWarnings, ...allowListMerge.warnings];
+  if (projectConfig.status === "valid" && projectConfig.config?.threatFeeds) warnings.push(PROJECT_THREAT_FEEDS_IGNORED_WARNING);
 
   return {
     mode,
     allowList: allowListMerge.allowList,
     denyList: mergeDenyListEntries(configSources, warnings),
+    threatFeeds: resolveEffectiveThreatFeeds(globalConfig),
     modeSource,
     allowListSources: allowListMerge.allowListSources,
     configSources,
@@ -195,11 +208,55 @@ function validateProtectMeConfigValue(
     return buildInvalidConfigSource(source, path, 'Config field "denyList" must be an array of strings when present.');
   }
 
+  const threatFeeds = validateThreatFeeds(value.threatFeeds);
+  if (typeof threatFeeds === "string") return buildInvalidConfigSource(source, path, threatFeeds);
+
   return {
     source,
     path,
     status: "valid",
-    config: buildConfigFile(mode, allowList, denyList),
+    config: { ...readUnknownConfigFields(value), ...buildConfigFile(mode, allowList, denyList, threatFeeds) },
+  };
+}
+
+// Fields this version does not know are kept, so a save does not drop what another version or program wrote.
+function readUnknownConfigFields(value: Record<string, unknown>): ProtectMeConfigFile {
+  return Object.fromEntries(Object.entries(value).filter(([key]) => !KNOWN_CONFIG_FIELDS.has(key)));
+}
+
+// Returns the settings, undefined when absent, or the message that says what is wrong.
+function validateThreatFeeds(value: unknown): ProtectMeThreatFeedsConfig | undefined | string {
+  if (value === undefined) return undefined;
+  if (!isPlainRecord(value)) return 'Config field "threatFeeds" must be an object when present.';
+
+  const { enabled, refreshHours, defaultSources, sources } = value;
+  if (enabled !== undefined && typeof enabled !== "boolean") return 'Config field "threatFeeds.enabled" must be true or false.';
+  if (defaultSources !== undefined && typeof defaultSources !== "boolean") return 'Config field "threatFeeds.defaultSources" must be true or false.';
+  if (refreshHours !== undefined && !(typeof refreshHours === "number" && Number.isFinite(refreshHours) && refreshHours >= MIN_THREAT_FEED_REFRESH_HOURS)) {
+    return `Config field "threatFeeds.refreshHours" must be a number of at least ${MIN_THREAT_FEED_REFRESH_HOURS}.`;
+  }
+  if (sources !== undefined && !(Array.isArray(sources) && sources.every(isThreatFeedSource))) {
+    return 'Config field "threatFeeds.sources" must be a list of { "name", "url" } entries with an https:// or file:// url.';
+  }
+
+  return value as ProtectMeThreatFeedsConfig;
+}
+
+function isThreatFeedSource(value: unknown): value is ProtectMeThreatFeedSource {
+  if (!isPlainRecord(value)) return false;
+
+  return typeof value.name === "string" && value.name.trim().length > 0 && typeof value.url === "string" && THREAT_FEED_URL_PATTERN.test(value.url);
+}
+
+function resolveEffectiveThreatFeeds(globalConfig: ParsedProtectMeConfig): EffectiveThreatFeedsConfig {
+  const settings = globalConfig.status === "valid" ? globalConfig.config?.threatFeeds : undefined;
+  const sources = [...(settings?.defaultSources === false ? [] : DEFAULT_THREAT_FEED_SOURCES), ...(settings?.sources ?? [])];
+
+  return {
+    enabled: settings?.enabled === true,
+    refreshHours: settings?.refreshHours ?? DEFAULT_THREAT_FEED_REFRESH_HOURS,
+    // One source per name: a later entry replaces a built-in one of the same name.
+    sources: [...new Map(sources.map((feedSource) => [feedSource.name, feedSource])).values()],
   };
 }
 
@@ -226,11 +283,13 @@ function buildConfigFile(
   mode: ProtectMeMode | undefined,
   allowList: string[] | undefined,
   denyList: string[] | undefined,
+  threatFeeds: ProtectMeThreatFeedsConfig | undefined,
 ): ProtectMeConfigFile {
   const config: ProtectMeConfigFile = {};
   if (mode) config.mode = mode;
   if (allowList) config.allowList = allowList;
   if (denyList) config.denyList = denyList;
+  if (threatFeeds) config.threatFeeds = threatFeeds;
 
   return config;
 }
@@ -327,6 +386,7 @@ function buildFailClosedEffectiveConfig(
     allowList: [],
     // The deny entries of a source that is still valid keep applying.
     denyList: mergeDenyListEntries(configSources, failClosedWarnings),
+    threatFeeds: resolveEffectiveThreatFeeds(configSources.find((configSource) => configSource.source === "global") ?? configSources[0]!),
     modeSource: "default",
     allowListSources: [],
     configSources,

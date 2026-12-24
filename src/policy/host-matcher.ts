@@ -2,17 +2,21 @@ import {
   buildPublicSuffixHostWarning,
   isChildSubdomainHostKind,
   isExactOnlyHostKind,
+  isIcannPublicSuffixDnsHost,
   isPublicSuffixDnsHost,
   isSingleLabelDnsHost,
   normalizeHostInput,
   type HostNormalizationWarning,
   type NormalizedHostKind,
 } from "./host-normalization.ts";
+import { isIpInRange, parseCidr, parseIpAddress, type IpRange } from "./ip-ranges.ts";
 
 export interface NormalizedAllowListEntry {
   input: string;
   host: string;
   kind: NormalizedHostKind;
+  // Set for an address range entry such as "172.16.0.0/12". host then holds the range text.
+  range?: IpRange;
 }
 
 export interface NormalizedAllowListResult {
@@ -34,10 +38,19 @@ export function normalizeAllowListEntries(entries: string[]): NormalizedAllowLis
   const seenHosts = new Set<string>();
 
   for (const entry of entries) {
+    const range = parseCidr(entry);
+    if (range) {
+      if (!seenHosts.has(range.text)) normalizedEntries.push({ input: entry, host: range.text, kind: "ip", range });
+      seenHosts.add(range.text);
+      continue;
+    }
+
     const result = normalizeHostInput(entry);
     warnings.push(...result.warnings);
     if (!result.host || !result.kind || seenHosts.has(result.host)) continue;
-    if (isPublicSuffixDnsHost(result.host, result.kind)) {
+    // "com" would cover every site. A private-section suffix such as "s3.amazonaws.com" is a real host and
+    // stays as an entry that matches only itself.
+    if (isIcannPublicSuffixDnsHost(result.host, result.kind)) {
       warnings.push(buildPublicSuffixHostWarning(entry));
       continue;
     }
@@ -71,8 +84,13 @@ export function matchAllowedHost(hostOrUrl: string, allowList: string[]): HostMa
     };
   }
 
+  const requestAddress = requestHost.kind === "ip" ? parseIpAddress(requestHost.host) : null;
+
   for (const allowEntry of normalizedAllowList.normalizedEntries) {
-    if (!doesAllowEntryMatchHost(requestHost.host, requestHost.kind, allowEntry.host, allowEntry.kind)) continue;
+    const matches = allowEntry.range
+      ? requestAddress !== null && isIpInRange(requestAddress, allowEntry.range)
+      : doesAllowEntryMatchHost(requestHost.host, requestHost.kind, allowEntry.host, allowEntry.kind);
+    if (!matches) continue;
 
     return {
       allowed: true,

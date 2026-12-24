@@ -10,6 +10,7 @@ import {
 } from "../config/index.ts";
 import { PROTECTME_COMMAND_NAME } from "../constants.ts";
 import { readRecentBlockedHosts } from "../logging/blocked-attempt-log.ts";
+import { getDefaultThreatFeedService } from "../threat/feed-store.ts";
 import { ProtectMePanelComponent } from "./protectme-panel/component.ts";
 import type {
   ProtectMeCommandDependencies,
@@ -61,6 +62,20 @@ export function createDefaultProtectMeCommandDependencies(): ProtectMeCommandDep
     readRecentBlockedHosts,
     mutateProjectConfig: mutateProjectProtectMeConfig,
     mutateGlobalConfig: mutateGlobalProtectMeConfig,
+    async readThreatFeedStatus(config) {
+      const settings = config.effective.threatFeeds ?? { enabled: false, refreshHours: 24, sources: [] };
+
+      return getDefaultThreatFeedService().status(settings, config.paths.agentDir ?? getPiAgentDir());
+    },
+    refreshThreatFeeds(config) {
+      const settings = config.effective.threatFeeds;
+      if (!settings) return;
+
+      // The panel does not wait for the download. A failure shows as "failed" the next time the panel opens.
+      void getDefaultThreatFeedService()
+        .refreshIfStale(settings, config.paths.agentDir ?? getPiAgentDir(), true)
+        .catch(() => null);
+    },
   };
 }
 
@@ -91,7 +106,7 @@ export async function handleProtectMeCommand(
   const projectTrusted = readProjectTrusted(ctx);
   const config = await dependencies.loadConfig(buildProtectMeConfigLoadInput(ctx.cwd, homeDir, agentDir, projectTrusted));
   const recentBlockedHosts = await dependencies.readRecentBlockedHosts(config.paths.blockedAttemptLogPath);
-  const state = { config, recentBlockedHosts };
+  const state = { config, recentBlockedHosts, threatFeeds: await dependencies.readThreatFeedStatus?.(config) };
   const actionDependencies = buildProtectMePanelActionDependencies(ctx.cwd, homeDir, agentDir, projectTrusted, ui, dependencies);
 
   await ui.custom<void>((tui, theme, _keybindings, done) => {
@@ -119,6 +134,8 @@ function buildProtectMePanelActionDependencies(
     readRecentBlockedHosts: dependencies.readRecentBlockedHosts,
     mutateProjectConfig: dependencies.mutateProjectConfig,
     mutateGlobalConfig: dependencies.mutateGlobalConfig,
+    readThreatFeedStatus: dependencies.readThreatFeedStatus,
+    refreshThreatFeeds: dependencies.refreshThreatFeeds,
   };
 }
 

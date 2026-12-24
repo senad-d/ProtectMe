@@ -18,7 +18,7 @@ commands:
 ports: {}
 areas:
   - id: network-guard
-    paths: [src/config/, src/events/, src/logging/, src/policy/, src/constants.ts, src/extension.ts]
+    paths: [src/config/, src/events/, src/logging/, src/policy/, src/threat/, src/constants.ts, src/extension.ts]
     agent: backend
   - id: configuration-panel
     paths: [src/ui/]

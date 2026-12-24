@@ -2,10 +2,11 @@ import { Key, matchesKey } from "@earendil-works/pi-tui";
 
 import { normalizeConfigAllowListEntry, type ProtectMeMode } from "../../config/index.ts";
 import { suggestCleanAllowListEntry } from "../../policy/index.ts";
-import { saveProtectMePanelAllowListEntry, saveProtectMePanelMode } from "./actions.ts";
+import { saveProtectMePanelAllowListEntry, saveProtectMePanelMode, saveProtectMePanelThreatFeeds } from "./actions.ts";
 import {
   buildProtectMePanelSettings,
   clamp,
+  isThreatFeedsEnabled,
   renderProtectMePanel,
   renderProtectMePanelDialog,
 } from "./rendering.ts";
@@ -24,8 +25,9 @@ const SAVE_PROJECT_VALUE = "save-project";
 const SAVE_GLOBAL_VALUE = "save-global";
 const CANCEL_VALUE = "cancel";
 const CONFIRM_DIALOG_OPTION_COUNT = 3;
+const THREAT_FEEDS_DIALOG_OPTION_COUNT = 2;
 
-type ProtectMePanelView = EntryConfirmView | EntryInputView | MainView | ModeConfirmView | RecentHostsView;
+type ProtectMePanelView = EntryConfirmView | EntryInputView | MainView | ModeConfirmView | RecentHostsView | ThreatFeedsConfirmView;
 
 interface MainView {
   kind: "main";
@@ -50,6 +52,12 @@ interface EntryConfirmView {
 
 interface RecentHostsView {
   kind: "recentHosts";
+}
+
+interface ThreatFeedsConfirmView {
+  kind: "threatFeedsConfirm";
+  enable: boolean;
+  selectedOptionIndex: number;
 }
 
 export class ProtectMePanelComponent {
@@ -98,6 +106,11 @@ export class ProtectMePanelComponent {
 
     if (this.view.kind === "entryConfirm") {
       this.handleEntryConfirmInput(data, this.view);
+      return;
+    }
+
+    if (this.view.kind === "threatFeedsConfirm") {
+      this.handleThreatFeedsConfirmInput(data, this.view);
       return;
     }
 
@@ -189,6 +202,22 @@ export class ProtectMePanelComponent {
     if (matchesKey(data, Key.enter)) this.resolveEntryConfirmation(view);
   }
 
+  private handleThreatFeedsConfirmInput(data: string, view: ThreatFeedsConfirmView): void {
+    if (isCancelInput(data)) {
+      this.cancelToMain("Threat feeds unchanged.");
+      return;
+    }
+
+    if (isQuitInput(data)) {
+      this.done();
+      return;
+    }
+
+    if (matchesKey(data, Key.up)) this.moveDialogOption(view, -1, THREAT_FEEDS_DIALOG_OPTION_COUNT);
+    if (matchesKey(data, Key.down)) this.moveDialogOption(view, 1, THREAT_FEEDS_DIALOG_OPTION_COUNT);
+    if (matchesKey(data, Key.enter)) this.resolveThreatFeedsConfirmation(view);
+  }
+
   private handleRecentHostsInput(data: string): void {
     if (isCancelInput(data) || matchesKey(data, Key.enter)) {
       this.returnToMain();
@@ -214,6 +243,32 @@ export class ProtectMePanelComponent {
     if (selectedSetting.action === "toggleMode") this.startModeConfirmation();
     if (selectedSetting.action === "addEntry") this.startEntryEditor();
     if (selectedSetting.action === "showRecentBlockedHosts") this.openRecentHosts();
+    if (selectedSetting.action === "toggleThreatFeeds") this.startThreatFeedsConfirmation();
+  }
+
+  private startThreatFeedsConfirmation(): void {
+    this.statusMessage = undefined;
+    this.view = { kind: "threatFeedsConfirm", enable: !isThreatFeedsEnabled(this.state), selectedOptionIndex: 0 };
+    this.invalidateAndRender();
+  }
+
+  private resolveThreatFeedsConfirmation(view: ThreatFeedsConfirmView): void {
+    if (view.selectedOptionIndex !== 0) {
+      this.cancelToMain("Threat feeds unchanged.");
+      return;
+    }
+    if (!this.startSave()) return;
+
+    void this.performThreatFeedsSave(view.enable);
+  }
+
+  private async performThreatFeedsSave(enabled: boolean): Promise<void> {
+    try {
+      const result = await saveProtectMePanelThreatFeeds(this.state, this.actionDependencies!, enabled);
+      this.finishAction(result);
+    } catch (error) {
+      this.failAction(error);
+    }
   }
 
   private startModeConfirmation(): void {
@@ -241,8 +296,12 @@ export class ProtectMePanelComponent {
     this.invalidateAndRender();
   }
 
-  private moveDialogOption(view: EntryConfirmView | ModeConfirmView, delta: number): void {
-    view.selectedOptionIndex = clamp(view.selectedOptionIndex + delta, 0, CONFIRM_DIALOG_OPTION_COUNT - 1);
+  private moveDialogOption(
+    view: EntryConfirmView | ModeConfirmView | ThreatFeedsConfirmView,
+    delta: number,
+    optionCount = CONFIRM_DIALOG_OPTION_COUNT,
+  ): void {
+    view.selectedOptionIndex = clamp(view.selectedOptionIndex + delta, 0, optionCount - 1);
     this.invalidateAndRender();
   }
 
@@ -375,8 +434,31 @@ function buildDialog(view: ProtectMePanelView, state: ProtectMePanelState): Prot
   if (view.kind === "entryInput") return buildEntryInputDialog(view);
   if (view.kind === "entryConfirm") return buildEntryConfirmDialog(view);
   if (view.kind === "recentHosts") return buildRecentHostsDialog(state);
+  if (view.kind === "threatFeedsConfirm") return buildThreatFeedsConfirmDialog(view, state);
 
   return buildEntryInputDialog({ kind: "entryInput", value: "" });
+}
+
+function buildThreatFeedsConfirmDialog(view: ThreatFeedsConfirmView, state: ProtectMePanelState): ProtectMePanelDialog {
+  const sources = state.config.effective.threatFeeds?.sources ?? [];
+  const lines = view.enable
+    ? [
+        `ProtectMe will download ${sources.length} public lists of known bad hosts and refresh them on a schedule.`,
+        `Lists: ${sources.map((feedSource) => feedSource.name).join(", ")}`,
+        "A listed host is refused in both modes. An exact allow-list entry overrides a list.",
+      ]
+    : ["Known bad hosts will no longer be refused.", "The downloaded lists stay on disk and are not refreshed."];
+
+  return {
+    title: view.enable ? "Turn threat feeds on" : "Turn threat feeds off",
+    lines,
+    footer: "↑↓ choose • Enter confirm • Esc cancel",
+    options: [
+      { label: `Save threat feeds ${view.enable ? "on" : "off"} to global config`, value: SAVE_GLOBAL_VALUE },
+      { label: "Cancel", value: CANCEL_VALUE },
+    ],
+    selectedOptionIndex: view.selectedOptionIndex,
+  };
 }
 
 function buildModeConfirmDialog(view: ModeConfirmView, state: ProtectMePanelState): ProtectMePanelDialog {

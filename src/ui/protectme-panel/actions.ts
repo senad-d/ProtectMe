@@ -7,6 +7,7 @@ import {
   removeProtectMeConfigAllowListEntry,
   selectProtectMeConfigEditSource,
   setProtectMeConfigMode,
+  setProtectMeConfigThreatFeedsEnabled,
   type ParsedProtectMeConfig,
   type ProtectMeConfigFile,
   type ProtectMeConfigMutation,
@@ -38,6 +39,9 @@ export async function executeProtectMePanelAction(
   if (action === "toggleMode") return toggleProtectMePanelMode(writeTarget, state, dependencies);
   if (action === "addEntry") return addProtectMePanelEntry(writeTarget, state, dependencies);
   if (action === "removeEntry") return removeProtectMePanelEntry(writeTarget, state, dependencies);
+  if (action === "toggleThreatFeeds") {
+    return saveProtectMePanelThreatFeeds(state, dependencies, state.config.effective.threatFeeds?.enabled !== true);
+  }
 
   return cancelProtectMePanelAction("Recent blocked hosts opened.");
 }
@@ -121,6 +125,24 @@ export async function saveProtectMePanelMode(
   const mutation = (currentConfig: ProtectMeConfigFile) => setProtectMeConfigMode(currentConfig, nextMode);
 
   return saveProtectMePanelConfig(writeTarget, state, dependencies, mutation, `Saved ${writeTarget} mode ${nextMode}.`);
+}
+
+// Threat feed settings live in the global config only, so there is no file to choose.
+export async function saveProtectMePanelThreatFeeds(
+  state: ProtectMePanelState,
+  dependencies: ProtectMePanelActionDependencies,
+  enabled: boolean,
+): Promise<ProtectMePanelActionResult> {
+  const source = selectProtectMeConfigEditSource(state.config, "global");
+  const unsafeResult = buildUnsafeSourceActionResult(source, dependencies);
+  if (unsafeResult) return unsafeResult;
+
+  const mutation = (currentConfig: ProtectMeConfigFile) => setProtectMeConfigThreatFeedsEnabled(currentConfig, enabled);
+  const message = enabled ? "Threat feeds on. The lists download in the background." : "Threat feeds off.";
+  const result = await saveProtectMePanelConfig("global", state, dependencies, mutation, message);
+  if (result.status === "success" && enabled) dependencies.refreshThreatFeeds?.(state.config);
+
+  return result;
 }
 
 export async function saveProtectMePanelAllowListEntry(
@@ -218,6 +240,7 @@ async function refreshProtectMePanelState(
 
   state.config = config;
   state.recentBlockedHosts = recentBlockedHosts;
+  state.threatFeeds = await dependencies.readThreatFeedStatus?.(config);
 }
 
 function buildProtectMeConfigLoadInput(cwd: string, homeDir: string, agentDir: string, projectTrusted: boolean): ProtectMeConfigPathInput {

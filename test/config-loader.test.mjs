@@ -434,6 +434,89 @@ test("failed queued mutations leave existing config intact", async () => {
   assert.deepEqual(result.projectConfig.config, { mode: "block", allowList: ["safe.example.com"] });
 });
 
+test("threat feed settings come from the global config only and default to off", async () => {
+  const defaults = await loadProtectMeConfig(createCasePaths("threat-default"));
+  assert.equal(defaults.effective.threatFeeds.enabled, false);
+  assert.equal(defaults.effective.threatFeeds.refreshHours, 24);
+  assert.deepEqual(
+    defaults.effective.threatFeeds.sources.map((feedSource) => feedSource.name),
+    ["spamhaus-drop", "spamhaus-drop-v6", "feodo-tracker", "urlhaus-online", "hagezi-tif-mini"],
+  );
+  assert.equal(defaults.effective.threatFeeds.sources.every((feedSource) => feedSource.url.startsWith("https://")), true);
+
+  const paths = createCasePaths("threat-global");
+  await writeJsonConfig(paths.globalConfigPath, {
+    threatFeeds: {
+      enabled: true,
+      refreshHours: 6,
+      sources: [
+        { name: "company", url: "https://lists.example.com/bad-hosts.txt" },
+        { name: "feodo-tracker", url: "file:///srv/lists/feodo.txt" },
+      ],
+    },
+  });
+  await writeJsonConfig(paths.projectConfigPath, { threatFeeds: { enabled: false, sources: [{ name: "project", url: "https://project.example/list" }] } });
+
+  const result = await loadProtectMeConfig(paths);
+
+  assert.equal(result.effective.threatFeeds.enabled, true);
+  assert.equal(result.effective.threatFeeds.refreshHours, 6);
+  assert.deepEqual(
+    result.effective.threatFeeds.sources.map((feedSource) => feedSource.name),
+    ["spamhaus-drop", "spamhaus-drop-v6", "feodo-tracker", "urlhaus-online", "hagezi-tif-mini", "company"],
+  );
+  assert.equal(result.effective.threatFeeds.sources.find((feedSource) => feedSource.name === "feodo-tracker").url, "file:///srv/lists/feodo.txt");
+  assert.deepEqual(result.effective.warnings, ["project threatFeeds ignored: threat feed settings are read from the global config only."]);
+});
+
+test("built-in threat feed sources can be left out", async () => {
+  const paths = createCasePaths("threat-own-sources");
+  await writeJsonConfig(paths.globalConfigPath, {
+    threatFeeds: { enabled: true, defaultSources: false, sources: [{ name: "company", url: "https://lists.example.com/bad-hosts.txt" }] },
+  });
+
+  assert.deepEqual((await loadProtectMeConfig(paths)).effective.threatFeeds.sources, [
+    { name: "company", url: "https://lists.example.com/bad-hosts.txt" },
+  ]);
+});
+
+test("invalid threat feed settings make the config invalid", () => {
+  for (const [threatFeeds, pattern] of [
+    [[], /"threatFeeds" must be an object/u],
+    [{ enabled: "yes" }, /"threatFeeds\.enabled" must be true or false/u],
+    [{ defaultSources: 1 }, /"threatFeeds\.defaultSources" must be true or false/u],
+    [{ refreshHours: 0.5 }, /"threatFeeds\.refreshHours" must be a number of at least 1/u],
+    [{ refreshHours: "6" }, /"threatFeeds\.refreshHours"/u],
+    [{ sources: [{ name: "plain", url: "http://lists.example.com/x" }] }, /https:\/\/ or file:\/\/ url/u],
+    [{ sources: [{ name: "", url: "https://lists.example.com/x" }] }, /"threatFeeds\.sources"/u],
+    [{ sources: "https://lists.example.com/x" }, /"threatFeeds\.sources"/u],
+  ]) {
+    const parsed = parseProtectMeConfigText("global", "/tmp/protectme.json", JSON.stringify({ threatFeeds }));
+
+    assert.equal(parsed.status, "invalid", JSON.stringify(threatFeeds));
+    assert.match(parsed.message, pattern, JSON.stringify(threatFeeds));
+  }
+});
+
+test("a save keeps threat feed settings and fields this version does not know", async () => {
+  const paths = createCasePaths("keep-fields");
+  await writeJsonConfig(paths.globalConfigPath, {
+    mode: "block",
+    allowList: ["example.com"],
+    threatFeeds: { enabled: true, refreshHours: 12 },
+    futureSetting: { nested: true },
+  });
+
+  await mutateGlobalProtectMeConfig(paths, (current) => ({ ...current, allowList: [...(current.allowList ?? []), "added.example"] }));
+
+  assert.deepEqual(JSON.parse(await readFile(paths.globalConfigPath, "utf8")), {
+    futureSetting: { nested: true },
+    mode: "block",
+    allowList: ["example.com", "added.example"],
+    threatFeeds: { enabled: true, refreshHours: 12 },
+  });
+});
+
 function appendConfigEntryAfterDelay(entry) {
   return async (config) => {
     await waitOneTurn();
